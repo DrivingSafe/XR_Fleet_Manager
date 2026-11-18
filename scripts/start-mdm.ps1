@@ -36,8 +36,12 @@ if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
 
 foreach ($dir in @("control-server", "admin-dashboard")) {
     $full = Join-Path $Root $dir
-    if (-not (Test-Path (Join-Path $full "node_modules"))) {
-        Write-Host "[2/4] $dir 패키지 설치 중 (최초 1회)..." -ForegroundColor Yellow
+    $needInstall = -not (Test-Path (Join-Path $full "node_modules"))
+    if ($dir -eq "control-server" -and -not (Test-Path (Join-Path $full "node_modules\ffmpeg-static"))) {
+        $needInstall = $true
+    }
+    if ($needInstall) {
+        Write-Host "[2/4] $dir 패키지 설치 중..." -ForegroundColor Yellow
         Push-Location $full
         npm install
         Pop-Location

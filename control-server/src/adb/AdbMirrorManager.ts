@@ -15,6 +15,13 @@ function resolveFfmpegBin(): string | undefined {
   if (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH)) return process.env.FFMPEG_PATH;
   const prebuilt = path.resolve(__dirname, '../../../prebuilt/ffmpeg.exe');
   if (fs.existsSync(prebuilt)) return prebuilt;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const staticBin = require('ffmpeg-static') as string | null;
+    if (staticBin && fs.existsSync(staticBin)) return staticBin;
+  } catch {
+    /* ignore */
+  }
   if (fs.existsSync('C:\\ffmpeg\\bin\\ffmpeg.exe')) return 'C:\\ffmpeg\\bin\\ffmpeg.exe';
   try {
     const found = execFileSync('where.exe', ['ffmpeg'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
