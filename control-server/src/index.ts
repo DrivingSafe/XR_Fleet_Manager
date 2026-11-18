@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { AdbBackupExecutor } from './adb/AdbBackupExecutor';
 import { AdbMirrorManager } from './adb/AdbMirrorManager';
 import { provisionUsbQuest } from './adb/UsbProvisioner';
+import { WirelessAdbManager } from './adb/WirelessAdbManager';
 import { CommandRouter } from './core/CommandRouter';
 import { DeviceRegistry } from './core/DeviceRegistry';
 import { isCommandRequest, parseAgentMessage, type DashboardMessage } from './types/protocol';
@@ -25,6 +26,7 @@ const adb = new AdbBackupExecutor({
   devicePort: ADB_DEVICE_PORT,
 });
 const router = new CommandRouter(registry, adb, { log });
+const wirelessAdb = new WirelessAdbManager(log);
 const adbMirror = new AdbMirrorManager(
   adb,
   (f) => {
@@ -169,6 +171,45 @@ app.post('/api/provision', async (req, res) => {
   res.status(result.ok ? 200 : 400).json(result);
 });
 
+app.get('/api/adb/status', async (_req, res) => {
+  res.json(await wirelessAdb.getStatus());
+});
+
+app.post('/api/adb/connect', async (req, res) => {
+  const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
+  const result = await wirelessAdb.connectUsbWireless(serial);
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/adb/disconnect', async (req, res) => {
+  const target = typeof req.body?.target === 'string' ? req.body.target : '';
+  if (!target) {
+    res.status(400).json({ ok: false, message: 'target required' });
+    return;
+  }
+  res.json(await wirelessAdb.disconnectWireless(target));
+});
+
+app.post('/api/adb/preview/start', (req, res) => {
+  const target = typeof req.body?.target === 'string' ? req.body.target : '';
+  const title = typeof req.body?.title === 'string' ? req.body.title : undefined;
+  if (!target) {
+    res.status(400).json({ ok: false, message: 'target required' });
+    return;
+  }
+  const result = wirelessAdb.startPreview(target, title);
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/adb/preview/stop', (req, res) => {
+  const target = typeof req.body?.target === 'string' ? req.body.target : '';
+  if (!target) {
+    res.status(400).json({ ok: false, message: 'target required' });
+    return;
+  }
+  res.json(wirelessAdb.stopPreview(target));
+});
+
 /**
  * POST /api/commands  { target, action, params? }
  * 모든 대상 기기의 처리(Agent → 필요 시 ADB 폴백)가 끝나면 기기별 결과 배열을 반환한다.
@@ -201,6 +242,7 @@ wss.on('listening', () => log(`WebSocket :${WS_PORT} (agents) / :${WS_PORT}/dash
 
 function shutdown(): void {
   log('shutting down');
+  wirelessAdb.stopAllPreviews();
   adbMirror.stopAll();
   registry.stop();
   wss.close();

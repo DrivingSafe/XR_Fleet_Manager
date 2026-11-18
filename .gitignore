@@ -16,6 +16,7 @@ captures/
 *.aab
 !prebuilt/
 !prebuilt/*.apk
+prebuilt/tools/
 
 # Unity
 [Ll]ibrary/

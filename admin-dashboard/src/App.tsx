@@ -4,7 +4,8 @@ import BulkControlBar from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
 import MirrorModal from './components/MirrorModal';
 import ResultsPanel from './components/ResultsPanel';
-import { useQuestSocket, type InstalledApp, type ProvisionResult } from './hooks/useQuestSocket';
+import WirelessAdbPanel from './components/WirelessAdbPanel';
+import { API_URL, useQuestSocket, type InstalledApp, type ProvisionResult } from './hooks/useQuestSocket';
 
 function useNow(intervalMs = 1000): number {
   const [now, setNow] = useState(() => Date.now());
@@ -197,6 +198,8 @@ export default function App() {
       />
 
       <ResultsPanel run={lastRun} error={error} onDismiss={dismissResult} />
+
+      <WirelessAdbPanel apiUrl={API_URL} connected={connected} />
 
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
         <div className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800">

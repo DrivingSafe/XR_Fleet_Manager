@@ -2,11 +2,90 @@
 .SYNOPSIS
   회사 PC 원클릭 실행기:
   1) Git 원격 저장소가 있으면 최신 코드/APK 자동 pull (업로드 없음)
-  2) 의존성 미설치 시 npm install
-  3) 포트 충돌 확인 후 control-server + admin-dashboard 실행 및 브라우저 오픈
+  2) adb, scrcpy, ffmpeg 설치 여부 확인 및 미설치 시 자동 구성
+  3) 의존성 미설치 시 npm install (ffmpeg-static 포함)
+  4) 포트 충돌 확인 후 control-server + admin-dashboard 실행 및 브라우저 오픈
 #>
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
+$ToolsDir = Join-Path $Root "prebuilt\tools"
+
+function Find-Exe($name, $extraPaths) {
+    $cmd = Get-Command $name -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($p in $extraPaths) {
+        if ($p -and (Test-Path $p)) { return $p }
+    }
+    return $null
+}
+
+function Ensure-ScrcpyAndAdb {
+    $scrcpyDir = Join-Path $ToolsDir "scrcpy"
+    $ptDir = Join-Path $ToolsDir "platform-tools"
+
+    $scrcpyPaths = @(
+        (Join-Path $scrcpyDir "scrcpy.exe")
+    ) + (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Genymobile.scrcpy*\*\scrcpy.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+
+    $adbPaths = @(
+        (Join-Path $ptDir "adb.exe"),
+        (Join-Path $scrcpyDir "adb.exe"),
+        "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+    ) + (Get-ChildItem "C:\Program Files\Unity\Hub\Editor\*\Editor\Data\PlaybackEngines\AndroidPlayer\SDK\platform-tools\adb.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+
+    $scrcpyExe = Find-Exe "scrcpy" $scrcpyPaths
+    $adbExe = Find-Exe "adb" $adbPaths
+
+    if (-not $scrcpyExe) {
+        Write-Host "  -> scrcpy 미설치: 공식 Windows 버전 자동 다운로드 중..." -ForegroundColor Yellow
+        New-Item -ItemType Directory -Force -Path $scrcpyDir | Out-Null
+        $zipPath = Join-Path $ToolsDir "scrcpy-win64.zip"
+        try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/Genymobile/scrcpy/releases/latest" -Headers @{ "User-Agent" = "QuestMDM" }
+            $asset = $rel.assets | Where-Object { $_.name -match "^scrcpy-win64-.*\.zip$" } | Select-Object -First 1
+            if ($asset) {
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+                $tmpExtract = Join-Path $ToolsDir "scrcpy-tmp"
+                if (Test-Path $tmpExtract) { Remove-Item $tmpExtract -Recurse -Force }
+                Expand-Archive -Path $zipPath -DestinationPath $tmpExtract -Force
+                $inner = Get-ChildItem $tmpExtract -Directory | Select-Object -First 1
+                if ($inner) {
+                    Copy-Item "$($inner.FullName)\*" $scrcpyDir -Recurse -Force
+                }
+                Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+                $scrcpyExe = Join-Path $scrcpyDir "scrcpy.exe"
+                if (-not $adbExe -and (Test-Path (Join-Path $scrcpyDir "adb.exe"))) {
+                    $adbExe = Join-Path $scrcpyDir "adb.exe"
+                }
+                Write-Host "  -> scrcpy 자동 구성 완료: $scrcpyExe" -ForegroundColor Green
+            }
+        } catch {
+            Write-Host "  -> scrcpy 자동 다운로드 실패(네트워크 확인 필요): $($_.Exception.Message)" -ForegroundColor DarkYellow
+        }
+    } else {
+        Write-Host "  -> scrcpy 확인됨: $scrcpyExe" -ForegroundColor Green
+    }
+
+    if (-not $adbExe) {
+        Write-Host "  -> adb 미설치: Android platform-tools 자동 다운로드 중..." -ForegroundColor Yellow
+        New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
+        $ptZip = Join-Path $ToolsDir "platform-tools.zip"
+        try {
+            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip -UseBasicParsing
+            Expand-Archive -Path $ptZip -DestinationPath $ToolsDir -Force
+            Remove-Item $ptZip -Force -ErrorAction SilentlyContinue
+            $adbExe = Join-Path $ptDir "adb.exe"
+            Write-Host "  -> adb 자동 구성 완료: $adbExe" -ForegroundColor Green
+        } catch {
+            Write-Host "  -> adb 자동 다운로드 실패: $($_.Exception.Message)" -ForegroundColor DarkYellow
+        }
+    } else {
+        Write-Host "  -> adb 확인됨: $adbExe" -ForegroundColor Green
+    }
+
+    return @{ adb = $adbExe; scrcpy = $scrcpyExe }
+}
 
 Write-Host ""
 Write-Host "==============================================" -ForegroundColor Cyan
@@ -19,7 +98,7 @@ if (Test-Path (Join-Path $Root ".git")) {
     if ($git) {
         $remote = (& git -C $Root remote 2>$null)
         if ($remote) {
-            Write-Host "[1/4] 최신 버전 확인 (git pull)..." -ForegroundColor Yellow
+            Write-Host "[1/5] 최신 버전 확인 (git pull)..." -ForegroundColor Yellow
             try {
                 & git -C $Root pull --ff-only
             } catch {
@@ -29,7 +108,7 @@ if (Test-Path (Join-Path $Root ".git")) {
     }
 }
 
-# 2) Node.js 확인 및 npm install
+# 2) Node.js 확인 및 npm install (ffmpeg-static 포함)
 if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
     throw "Node.js (npm) 가 설치되어 있지 않습니다. https://nodejs.org 에서 LTS 버전을 설치해 주세요."
 }
@@ -41,24 +120,36 @@ foreach ($dir in @("control-server", "admin-dashboard")) {
         $needInstall = $true
     }
     if ($needInstall) {
-        Write-Host "[2/4] $dir 패키지 설치 중..." -ForegroundColor Yellow
+        Write-Host "[2/5] $dir 패키지 설치 중..." -ForegroundColor Yellow
         Push-Location $full
         npm install
         Pop-Location
     }
 }
 
-# 3) 포트 8080 충돌 여부 확인 (점유 중이면 8090 사용)
+# 3) adb / scrcpy / ffmpeg 자동 확인 및 구성
+Write-Host "[3/5] 필수 도구 (adb, scrcpy, ffmpeg) 확인 중..." -ForegroundColor Yellow
+$tools = Ensure-ScrcpyAndAdb
+$ffmpegOk = (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $Root "control-server\node_modules\ffmpeg-static\ffmpeg.exe"))
+if ($ffmpegOk) {
+    Write-Host "  -> ffmpeg 확인됨" -ForegroundColor Green
+} else {
+    Write-Host "  -> ffmpeg 미확인 (npm install 시 자동 구성됨)" -ForegroundColor DarkYellow
+}
+
+# 4) 포트 8080 충돌 여부 확인 (점유 중이면 8090 사용)
 $listening = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort
 $wsPort = if ($listening -contains 8080) { 8090 } else { 8080 }
-Write-Host "[3/4] 서버 실행 (WS_PORT=$wsPort, HTTP=3000, Web=5173)..." -ForegroundColor Yellow
+Write-Host "[4/5] 서버 실행 (WS_PORT=$wsPort, HTTP=3000, Web=5173)..." -ForegroundColor Yellow
 
 $serverDir = Join-Path $Root "control-server"
 $dashDir = Join-Path $Root "admin-dashboard"
+$adbEnv = if ($tools.adb) { "`$env:ADB_PATH='$($tools.adb)'; " } else { "" }
+$scrcpyEnv = if ($tools.scrcpy) { "`$env:SCRCPY_PATH='$($tools.scrcpy)'; " } else { "" }
 
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$serverDir'; `$env:WS_PORT='$wsPort'; npm run dev"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; npm run dev"
 Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
 
 Start-Sleep -Seconds 3
-Write-Host "[4/4] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
+Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
 Start-Process "http://localhost:5173/"

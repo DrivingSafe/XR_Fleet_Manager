@@ -1,0 +1,242 @@
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { resolveAdbBin } from './AdbBackupExecutor';
+import { resolveFfmpegBin } from './AdbMirrorManager';
+
+const execFileAsync = promisify(execFile);
+
+export function resolveScrcpyBin(): string | undefined {
+  if (process.env.SCRCPY_PATH && fs.existsSync(process.env.SCRCPY_PATH)) return process.env.SCRCPY_PATH;
+  const bundled = path.resolve(__dirname, '../../../prebuilt/tools/scrcpy/scrcpy.exe');
+  if (fs.existsSync(bundled)) return bundled;
+  try {
+    const found = execFileSync('where.exe', ['scrcpy'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (found && fs.existsSync(found)) return found;
+  } catch {
+    /* ignore */
+  }
+  const winget = process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages')
+    : '';
+  if (winget && fs.existsSync(winget)) {
+    for (const dir of fs.readdirSync(winget)) {
+      if (!dir.startsWith('Genymobile.scrcpy')) continue;
+      const pkgDir = path.join(winget, dir);
+      for (const sub of fs.readdirSync(pkgDir)) {
+        const exe = path.join(pkgDir, sub, 'scrcpy.exe');
+        if (fs.existsSync(exe)) return exe;
+      }
+    }
+  }
+  return undefined;
+}
+
+export interface AdbUsbDevice {
+  serial: string;
+  state: string;
+  model: string;
+}
+
+export interface AdbWirelessDevice {
+  target: string;
+  ip: string;
+  state: string;
+  model: string;
+  previewRunning: boolean;
+}
+
+export interface WirelessAdbStatus {
+  tools: { adb: boolean; scrcpy: boolean; ffmpeg: boolean };
+  usbDevices: AdbUsbDevice[];
+  wirelessDevices: AdbWirelessDevice[];
+}
+
+export interface ConnectResult {
+  ok: boolean;
+  serial?: string;
+  ip?: string;
+  target?: string;
+  message: string;
+}
+
+/**
+ * USB 탐지 → tcpip 5555 전환 → wlan0 IP 획득 → adb connect 무선 유지 → scrcpy 다중 미리보기 관리.
+ */
+export class WirelessAdbManager {
+  private readonly previews = new Map<string, { proc: ChildProcess; title: string; startedAt: number }>();
+
+  constructor(private readonly log: (msg: string) => void = () => undefined) {}
+
+  private adbBin(): string | undefined {
+    return resolveAdbBin();
+  }
+
+  private async runAdb(args: string[], timeout = 15_000): Promise<string> {
+    const adb = this.adbBin() ?? 'adb';
+    const { stdout, stderr } = await execFileAsync(adb, args, { timeout });
+    return `${stdout}\n${stderr}`.trim();
+  }
+
+  async getStatus(): Promise<WirelessAdbStatus> {
+    const adb = this.adbBin();
+    const scrcpy = resolveScrcpyBin();
+    const ffmpeg = resolveFfmpegBin();
+    const tools = { adb: Boolean(adb), scrcpy: Boolean(scrcpy), ffmpeg: Boolean(ffmpeg) };
+
+    const usbDevices: AdbUsbDevice[] = [];
+    const wirelessDevices: AdbWirelessDevice[] = [];
+
+    try {
+      const out = await this.runAdb(['devices', '-l'], 8_000);
+      for (const raw of out.split(/\r?\n/).slice(1)) {
+        const line = raw.trim();
+        if (!line) continue;
+        const parts = line.split(/\s+/);
+        const id = parts[0];
+        const state = parts[1] ?? 'unknown';
+        const modelMatch = line.match(/model:(\S+)/);
+        const model = modelMatch ? modelMatch[1].replace(/_/g, ' ') : 'Quest';
+
+        if (id.includes(':')) {
+          wirelessDevices.push({
+            target: id,
+            ip: id.split(':')[0],
+            state,
+            model,
+            previewRunning: this.previews.has(id),
+          });
+        } else {
+          usbDevices.push({ serial: id, state, model });
+        }
+      }
+    } catch {
+      /* adb 미설치 또는 미실행 시 빈 목록 */
+    }
+
+    return { tools, usbDevices, wirelessDevices };
+  }
+
+  async connectUsbWireless(requestedSerial?: string): Promise<ConnectResult> {
+    const status = await this.getStatus();
+    if (status.usbDevices.length === 0) {
+      return { ok: false, message: 'USB로 연결된 Quest가 없습니다. 케이블을 연결해 주세요.' };
+    }
+
+    const chosen = requestedSerial
+      ? status.usbDevices.find((d) => d.serial === requestedSerial)
+      : status.usbDevices.find((d) => d.state === 'device') ?? status.usbDevices[0];
+
+    if (!chosen) {
+      return { ok: false, message: `선택한 기기(${requestedSerial})를 USB에서 찾을 수 없습니다.` };
+    }
+    if (chosen.state === 'unauthorized') {
+      return { ok: false, serial: chosen.serial, message: '헤드셋 안에서 "USB 디버깅 허용"을 눌러주세요.' };
+    }
+    if (chosen.state !== 'device') {
+      return { ok: false, serial: chosen.serial, message: `기기 상태가 준비되지 않았습니다 (${chosen.state}).` };
+    }
+
+    const serial = chosen.serial;
+    try {
+      this.log(`[wireless-adb] ${serial}: switching to tcpip 5555`);
+      await this.runAdb(['-s', serial, 'tcpip', '5555'], 10_000);
+      await new Promise((r) => setTimeout(r, 1_200));
+
+      const ipOut = await this.runAdb(['-s', serial, 'shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0'], 10_000);
+      let ip = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)/)?.[1];
+      if (!ip) {
+        const routeOut = await this.runAdb(['-s', serial, 'shell', 'ip', 'route'], 10_000);
+        ip = routeOut.match(/src\s+(\d+\.\d+\.\d+\.\d+)/)?.[1];
+      }
+      if (!ip) {
+        return { ok: false, serial, message: 'Quest의 Wi-Fi(wlan0) IP를 찾을 수 없습니다. Wi-Fi 연결을 확인하세요.' };
+      }
+
+      const target = `${ip}:5555`;
+      this.log(`[wireless-adb] ${serial}: connecting ${target}`);
+      const connOut = await this.runAdb(['connect', target], 10_000);
+      if (!/connected to/i.test(connOut)) {
+        return { ok: false, serial, ip, target, message: `무선 연결 실패: ${connOut}` };
+      }
+
+      return {
+        ok: true,
+        serial,
+        ip,
+        target,
+        message: `무선 ADB 연결 완료 (${target})! 이제 USB 케이블을 뽑아도 연결이 유지됩니다.`,
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        serial,
+        message: `무선 연결 중 오류: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+  }
+
+  async disconnectWireless(target: string): Promise<{ ok: boolean; message: string }> {
+    this.stopPreview(target);
+    try {
+      const out = await this.runAdb(['disconnect', target], 8_000);
+      return { ok: true, message: out || `disconnected ${target}` };
+    } catch (e) {
+      return { ok: false, message: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  startPreview(target: string, title?: string): { ok: boolean; message: string } {
+    const scrcpy = resolveScrcpyBin();
+    if (!scrcpy) {
+      return { ok: false, message: 'scrcpy가 설치되어 있지 않습니다. start-mdm.bat를 다시 실행해 자동 구성하세요.' };
+    }
+    if (this.previews.has(target)) {
+      return { ok: true, message: `이미 미리보기가 실행 중입니다 (${target}).` };
+    }
+
+    const adb = this.adbBin();
+    const winTitle = title?.trim() || `Quest (${target})`;
+    const args = ['-s', target, '--no-audio', '--max-fps=15', '--max-size=1280', '--window-title', winTitle];
+    this.log(`[scrcpy] start: ${scrcpy} ${args.join(' ')}`);
+
+    const proc = spawn(scrcpy, args, {
+      stdio: 'ignore',
+      env: { ...process.env, ...(adb ? { ADB: adb } : {}) },
+    });
+    this.previews.set(target, { proc, title: winTitle, startedAt: Date.now() });
+
+    const cleanup = () => {
+      const cur = this.previews.get(target);
+      if (cur?.proc === proc) this.previews.delete(target);
+    };
+    proc.on('close', cleanup);
+    proc.on('error', (err) => {
+      this.log(`[scrcpy] error (${target}): ${err.message}`);
+      cleanup();
+    });
+
+    return { ok: true, message: `scrcpy 미리보기 시작 (${winTitle})` };
+  }
+
+  stopPreview(target: string): { ok: boolean; message: string } {
+    const session = this.previews.get(target);
+    if (!session) return { ok: false, message: '실행 중인 미리보기가 없습니다.' };
+    try {
+      session.proc.kill();
+    } catch {
+      /* ignore */
+    }
+    this.previews.delete(target);
+    return { ok: true, message: `미리보기 중지됨 (${target})` };
+  }
+
+  stopAllPreviews(): void {
+    for (const target of [...this.previews.keys()]) {
+      this.stopPreview(target);
+    }
+  }
+}

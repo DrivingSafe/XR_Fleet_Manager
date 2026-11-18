@@ -8,7 +8,7 @@ import type {
 
 const HOST = import.meta.env.VITE_SERVER_HOST ?? window.location.hostname;
 const WS_URL = `ws://${HOST}:${import.meta.env.VITE_WS_PORT ?? 8080}/dashboard`;
-const API_URL = `http://${HOST}:${import.meta.env.VITE_API_PORT ?? 3000}`;
+export const API_URL = `http://${HOST}:${import.meta.env.VITE_API_PORT ?? 3000}`;
 
 export interface CommandRun {
   action: CommandRequest['action'];

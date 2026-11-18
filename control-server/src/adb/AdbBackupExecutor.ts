@@ -4,6 +4,14 @@ import { Adb } from '@devicefarmer/adbkit';
 
 export function resolveAdbBin(): string | undefined {
   if (process.env.ADB_PATH && fs.existsSync(process.env.ADB_PATH)) return process.env.ADB_PATH;
+  const root = path.resolve(__dirname, '../../..');
+  const bundled = [
+    path.join(root, 'prebuilt', 'tools', 'platform-tools', 'adb.exe'),
+    path.join(root, 'prebuilt', 'tools', 'scrcpy', 'adb.exe'),
+  ];
+  for (const p of bundled) {
+    if (fs.existsSync(p)) return p;
+  }
   const local = process.env.LOCALAPPDATA
     ? path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools', 'adb.exe')
     : '';

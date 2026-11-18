@@ -11,7 +11,7 @@ export interface AdbFramePayload {
   mimeType: 'image/jpeg' | 'image/png';
 }
 
-function resolveFfmpegBin(): string | undefined {
+export function resolveFfmpegBin(): string | undefined {
   if (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH)) return process.env.FFMPEG_PATH;
   const prebuilt = path.resolve(__dirname, '../../../prebuilt/ffmpeg.exe');
   if (fs.existsSync(prebuilt)) return prebuilt;
