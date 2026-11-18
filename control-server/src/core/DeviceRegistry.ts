@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { WebSocket } from 'ws';
 import {
   DEVICE_OFFLINE_TIMEOUT_MS,
@@ -26,8 +28,12 @@ export class DeviceRegistry extends EventEmitter {
   private readonly entries = new Map<string, Entry>();
   private sweeper: NodeJS.Timeout | null = null;
 
-  constructor(private readonly offlineMs: number = DEVICE_OFFLINE_TIMEOUT_MS) {
+  constructor(
+    private readonly offlineMs: number = DEVICE_OFFLINE_TIMEOUT_MS,
+    private readonly persistPath?: string,
+  ) {
     super();
+    this.loadPersisted();
   }
 
   start(): void {
@@ -75,6 +81,9 @@ export class DeviceRegistry extends EventEmitter {
       },
     };
     this.entries.set(d.serial, entry);
+    if (!prev || prev.snapshot.alias !== entry.snapshot.alias || prev.snapshot.ip !== entry.snapshot.ip) {
+      this.savePersisted();
+    }
 
     // entry.socket 을 먼저 교체했으므로, 이전 소켓의 close 이벤트가 와도 detachSocket 은 무시된다
     if (prev?.socket && prev.socket !== socket) {
@@ -118,6 +127,52 @@ export class DeviceRegistry extends EventEmitter {
     if (wanted.includes(TARGET_ALL)) return all;
     const set = new Set(wanted);
     return all.filter((d) => set.has(d.serial));
+  }
+
+  remove(serial: string): boolean {
+    const entry = this.entries.get(serial);
+    if (!entry) return false;
+    try {
+      entry.socket?.close(1000, 'removed');
+    } catch {
+      /* ignore */
+    }
+    this.entries.delete(serial);
+    this.savePersisted();
+    return true;
+  }
+
+  private loadPersisted(): void {
+    if (!this.persistPath || !fs.existsSync(this.persistPath)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.persistPath, 'utf8')) as DeviceSnapshot[];
+      if (!Array.isArray(raw)) return;
+      for (const d of raw) {
+        if (!d?.serial) continue;
+        this.entries.set(d.serial, {
+          socket: null,
+          snapshot: { ...d, status: 'OFFLINE', agentConnected: false, sdkConnected: false },
+        });
+      }
+    } catch {
+      /* 손상된 파일 무시 */
+    }
+  }
+
+  private savePersisted(): void {
+    if (!this.persistPath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.persistPath), { recursive: true });
+      const data = this.list().map((d) => ({
+        ...d,
+        status: 'OFFLINE' as const,
+        agentConnected: false,
+        sdkConnected: false,
+      }));
+      fs.writeFileSync(this.persistPath, JSON.stringify(data, null, 2), 'utf8');
+    } catch {
+      /* ignore */
+    }
   }
 
   private sweep(): void {

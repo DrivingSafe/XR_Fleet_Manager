@@ -8,6 +8,7 @@ const ACTION_LABEL: Record<string, string> = {
   SET_MIRROR: '화면 미리보기',
   SET_ALIAS: '이름 변경',
   LIST_APPS: '앱 목록 조회',
+  CLEAR_MEMORY: '메모리 정리',
   WAKE_UP: '화면 깨우기',
   REBOOT_DEVICE: '재부팅',
 };

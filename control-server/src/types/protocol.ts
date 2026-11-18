@@ -92,6 +92,7 @@ export const COMMAND_ACTIONS = [
   'SET_MIRROR',
   'SET_ALIAS',
   'LIST_APPS',
+  'CLEAR_MEMORY',
   'WAKE_UP',
   'REBOOT_DEVICE',
 ] as const;
@@ -196,6 +197,7 @@ export const EXECUTION_MATRIX: Record<CommandAction, ExecutionPath> = {
   SET_MIRROR: 'AGENT_ONLY',
   SET_ALIAS: 'AGENT_ONLY',
   LIST_APPS: 'AGENT_ONLY',
+  CLEAR_MEMORY: 'AGENT_ONLY',
   WAKE_UP: 'AGENT_THEN_ADB',
   REBOOT_DEVICE: 'ADB_PREFERRED',
 };
@@ -216,6 +218,7 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
     case 'SET_MIRROR':
     case 'SET_ALIAS':
     case 'LIST_APPS':
+    case 'CLEAR_MEMORY':
       return null; // Agent 전용 — ADB 대체 불가
   }
 }

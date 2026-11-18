@@ -464,6 +464,7 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
                 Protocol.Action.SET_MIRROR -> reply(doSetMirror(params))
                 Protocol.Action.SET_ALIAS -> reply(doSetAlias(params))
                 Protocol.Action.LIST_APPS -> reply(doListApps())
+                Protocol.Action.CLEAR_MEMORY -> reply(doClearMemory())
                 Protocol.Action.WAKE_UP -> reply(doWakeUp())
                 Protocol.Action.REBOOT_DEVICE ->
                     reply(CommandResult.unsupported("reboot requires system privilege; use ADB fallback"))
@@ -592,6 +593,32 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
                 arr.put(JSONObject().put("packageName", pkg).put("label", label))
             }
         return CommandResult.success(arr.toString())
+    }
+
+    /** CLEAR_MEMORY: 백그라운드에 남은 이전 교육 앱 프로세스 정리 */
+    @SuppressLint("MissingPermission")
+    private fun doClearMemory(): CommandResult {
+        val mem = ActivityManager.MemoryInfo()
+        activityManager.getMemoryInfo(mem)
+        val beforePct = if (mem.totalMem > 0L) (((mem.totalMem - mem.availMem) * 100L) / mem.totalMem).toInt() else -1
+
+        val fg = kiosk.currentForeground
+        val apps = packageManager.getInstalledApplications(0)
+        var killed = 0
+        for (app in apps) {
+            val pkg = app.packageName
+            if (pkg == packageName || pkg == fg) continue
+            if (pkg.startsWith("com.android.") || pkg.startsWith("com.oculus.") || pkg.startsWith("com.meta.")) continue
+            runCatching {
+                activityManager.killBackgroundProcesses(pkg)
+                killed++
+            }
+        }
+        System.gc()
+
+        activityManager.getMemoryInfo(mem)
+        val afterPct = if (mem.totalMem > 0L) (((mem.totalMem - mem.availMem) * 100L) / mem.totalMem).toInt() else -1
+        return CommandResult.success("메모리 정리 완료 (RAM ${beforePct}% → ${afterPct}%, 대상 ${killed}개)")
     }
 
     /** SET_MIRROR: Unity SDK 화면 미러링 제어 */

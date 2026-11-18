@@ -10,6 +10,7 @@
     <!-- ── 상주: 슬립 중에도 CPU/Wi-Fi 유지 ── -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
 
     <!-- ── 부팅 자동 시작 + 포그라운드 서비스 ── -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />

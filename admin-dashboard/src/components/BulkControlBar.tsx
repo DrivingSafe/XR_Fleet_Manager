@@ -211,6 +211,14 @@ export default function BulkControlBar({
           ☀ 깨우기
         </button>
         <button
+          className={`${btn} bg-slate-700 text-slate-100 hover:bg-slate-600`}
+          disabled={off}
+          onClick={() => onSend({ action: 'CLEAR_MEMORY', params: {} })}
+          {...tip('메모리 정리: 백그라운드에 남아있는 이전 교육 앱들을 종료해 버벅임을 줄입니다.')}
+        >
+          🧹 메모리 정리
+        </button>
+        <button
           className={`${btn} bg-rose-500/90 text-white hover:bg-rose-400`}
           disabled={off}
           onClick={reboot}

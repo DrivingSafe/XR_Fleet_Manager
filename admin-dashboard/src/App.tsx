@@ -35,6 +35,7 @@ export default function App() {
     sendCommand,
     fetchInstalledApps,
     provisionUsb,
+    removeDevice,
     clearFrames,
     dismissResult,
   } = useQuestSocket();
@@ -264,6 +265,7 @@ export default function App() {
               onToggle={toggle}
               onInspect={openInspect}
               onRename={(serial, alias) => void sendCommand({ target: serial, action: 'SET_ALIAS', params: { alias } })}
+              onRemove={(serial) => void removeDevice(serial)}
             />
           ))}
         </div>

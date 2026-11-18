@@ -27,6 +27,7 @@ object Protocol {
         const val SET_MIRROR = "SET_MIRROR"
         const val SET_ALIAS = "SET_ALIAS"
         const val LIST_APPS = "LIST_APPS"
+        const val CLEAR_MEMORY = "CLEAR_MEMORY"
         const val WAKE_UP = "WAKE_UP"
         const val REBOOT_DEVICE = "REBOOT_DEVICE"
     }

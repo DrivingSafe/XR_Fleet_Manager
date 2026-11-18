@@ -53,6 +53,7 @@ export interface QuestSocket {
   sendCommand: (req: CommandRequest) => Promise<void>;
   fetchInstalledApps: (serial: string) => Promise<InstalledApp[]>;
   provisionUsb: (alias?: string) => Promise<ProvisionResult>;
+  removeDevice: (serial: string) => Promise<void>;
   clearFrames: (serial?: string) => void;
   dismissResult: () => void;
 }
@@ -178,6 +179,14 @@ export function useQuestSocket(): QuestSocket {
     }
   }, []);
 
+  const removeDevice = useCallback(async (serial: string) => {
+    try {
+      await fetch(`${API_URL}/api/devices/${encodeURIComponent(serial)}`, { method: 'DELETE' });
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const clearFrames = useCallback((serial?: string) => {
     if (!serial) {
       setFrames({});
@@ -209,6 +218,7 @@ export function useQuestSocket(): QuestSocket {
     sendCommand,
     fetchInstalledApps,
     provisionUsb,
+    removeDevice,
     clearFrames,
     dismissResult,
   };

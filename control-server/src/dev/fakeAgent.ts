@@ -134,6 +134,8 @@ class FakeQuest {
         return ['SUCCESS', `alias set to ${p.alias.trim()}`];
       case 'LIST_APPS':
         return ['SUCCESS', JSON.stringify([{ packageName: GAME, label: 'VR Training' }])];
+      case 'CLEAR_MEMORY':
+        return ['SUCCESS', '메모리 정리 완료 (RAM 72% → 54%)'];
       case 'WAKE_UP':
         return ['SUCCESS', 'wake requested'];
       case 'REBOOT_DEVICE':

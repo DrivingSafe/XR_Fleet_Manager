@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DeviceSnapshot } from '../types/protocol';
@@ -13,6 +13,17 @@ export interface AdbFramePayload {
 
 function resolveFfmpegBin(): string | undefined {
   if (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH)) return process.env.FFMPEG_PATH;
+  const prebuilt = path.resolve(__dirname, '../../../prebuilt/ffmpeg.exe');
+  if (fs.existsSync(prebuilt)) return prebuilt;
+  if (fs.existsSync('C:\\ffmpeg\\bin\\ffmpeg.exe')) return 'C:\\ffmpeg\\bin\\ffmpeg.exe';
+  try {
+    const found = execFileSync('where.exe', ['ffmpeg'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (found && fs.existsSync(found)) return found;
+  } catch {
+    /* ignore */
+  }
   const winget = process.env.LOCALAPPDATA
     ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages')
     : '';
@@ -160,7 +171,7 @@ export class AdbMirrorManager {
         );
         const ffProc = spawn(
           ffmpegBin,
-          ['-fflags', 'nobuffer', '-flags', 'low_delay', '-f', 'h264', '-i', 'pipe:0', '-vf', 'fps=15', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '8', 'pipe:1'],
+          ['-probesize', '32', '-analyzeduration', '0', '-fflags', 'nobuffer', '-flags', 'low_delay', '-f', 'h264', '-i', 'pipe:0', '-vf', 'fps=15', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '8', 'pipe:1'],
           { stdio: ['pipe', 'pipe', 'ignore'] },
         );
         state.procs.push(adbProc, ffProc);

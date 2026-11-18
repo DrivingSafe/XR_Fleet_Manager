@@ -115,6 +115,9 @@ export class CommandRouter {
       if (path === 'AGENT_ONLY') {
         return done('NONE', false, agentOutcome, `agent-only action failed: ${agentMessage}`);
       }
+      if (agentOutcome === 'FAILED' && agentMessage.startsWith('package not installed:')) {
+        return done('AGENT', false, agentOutcome, `미설치 기기 (건너뜀): ${agentMessage.replace('package not installed: ', '')}`);
+      }
     }
 
     // ── 2) ADB 폴백 단계 ──

@@ -1,4 +1,5 @@
 import http from 'node:http';
+import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -17,7 +18,7 @@ const ADB_SERVER_PORT = Number(process.env.ADB_SERVER_PORT ?? 5037);
 
 const log = (msg: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${msg}`);
 
-const registry = new DeviceRegistry();
+const registry = new DeviceRegistry(undefined, path.resolve(__dirname, '../data/devices.json'));
 const adb = new AdbBackupExecutor({
   adbServerHost: ADB_SERVER_HOST,
   adbServerPort: ADB_SERVER_PORT,
@@ -145,6 +146,16 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/api/devices', (_req, res) => {
   res.json({ devices: registry.list() });
+});
+
+app.delete('/api/devices/:serial', (req, res) => {
+  const ok = registry.remove(req.params.serial);
+  if (!ok) {
+    res.status(404).json({ error: 'device not found' });
+    return;
+  }
+  pushToDashboards({ type: 'SNAPSHOT', devices: registry.list() });
+  res.json({ ok: true });
 });
 
 /**

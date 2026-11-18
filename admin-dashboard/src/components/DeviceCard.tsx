@@ -12,6 +12,7 @@ interface Props {
   onToggle: (serial: string) => void;
   onInspect: (serial: string) => void;
   onRename: (serial: string, alias: string) => void;
+  onRemove: (serial: string) => void;
 }
 
 const TEMP_WARN = 41;
@@ -57,6 +58,7 @@ export default function DeviceCard({
   onToggle,
   onInspect,
   onRename,
+  onRemove,
 }: Props) {
   const online = d.status === 'ONLINE';
   const lowBattery = d.battery >= 0 && d.battery < 20 && !d.isCharging;
@@ -260,6 +262,19 @@ export default function DeviceCard({
         {d.sdkConnected && <Badge tone="sky">고속 연동</Badge>}
         {!d.agentConnected && <Badge tone="rose">오프라인 · ADB 대기</Badge>}
         {!d.kioskLocked && !d.sdkConnected && d.agentConnected && <Badge tone="slate">대기</Badge>}
+        {!online && (
+          <button
+            type="button"
+            title="등록 목록에서 제거"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (window.confirm(`'${d.alias}' 기기를 목록에서 삭제할까요?`)) onRemove(d.serial);
+            }}
+            className="rounded px-1.5 py-0.5 text-[11px] text-slate-400 ring-1 ring-slate-700 hover:bg-rose-500/20 hover:text-rose-300"
+          >
+            삭제
+          </button>
+        )}
         <span className="ml-auto text-[11px] text-slate-500">{ago(now - d.lastSeen)}</span>
       </div>
     </div>
