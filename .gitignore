@@ -1,0 +1,22 @@
+node_modules/
+dist/
+dist-release/
+*.log
+.env
+
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+*.apk
+*.aab
+!prebuilt/
+!prebuilt/*.apk
+
+# Unity
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/

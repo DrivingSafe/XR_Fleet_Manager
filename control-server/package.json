@@ -1,0 +1,29 @@
+{
+  "name": "quest-mdm-control-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Meta Quest 원격 관제 시스템 - 중앙 제어 허브 (WS :8080, HTTP :3000)",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "test": "tsx --test src/test/router.test.ts",
+    "fake-agents": "tsx src/dev/fakeAgent.ts"
+  },
+  "dependencies": {
+    "@devicefarmer/adbkit": "^3.2.6",
+    "cors": "^2.8.5",
+    "express": "^4.21.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.16.0",
+    "@types/ws": "^8.5.12",
+    "tsx": "^4.19.1",
+    "typescript": "^5.6.3"
+  }
+}

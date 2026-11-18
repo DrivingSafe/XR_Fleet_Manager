@@ -1,0 +1,215 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  CommandRequest,
+  DashboardMessage,
+  DeviceCommandResult,
+  DeviceSnapshot,
+} from '@protocol';
+
+const HOST = import.meta.env.VITE_SERVER_HOST ?? window.location.hostname;
+const WS_URL = `ws://${HOST}:${import.meta.env.VITE_WS_PORT ?? 8080}/dashboard`;
+const API_URL = `http://${HOST}:${import.meta.env.VITE_API_PORT ?? 3000}`;
+
+export interface CommandRun {
+  action: CommandRequest['action'];
+  at: number;
+  results: DeviceCommandResult[];
+}
+
+export interface DeviceFrame {
+  data: string;
+  mimeType?: 'image/jpeg' | 'image/png';
+  width: number;
+  height: number;
+  timestamp: number;
+}
+
+export interface InstalledApp {
+  packageName: string;
+  label: string;
+}
+
+export interface ProvisionResult {
+  ok: boolean;
+  serial?: string;
+  alias?: string;
+  serverUrl?: string;
+  message: string;
+}
+
+export interface QuestSocket {
+  /** alias 오름차순(자연 정렬) 기기 목록 */
+  devices: DeviceSnapshot[];
+  /** 기기별 최신 미러링 프레임 */
+  frames: Record<string, DeviceFrame>;
+  /** 서버 WebSocket 연결 여부 */
+  connected: boolean;
+  /** 명령 전송 중 */
+  busy: boolean;
+  /** 마지막 명령 실행 결과 */
+  lastRun: CommandRun | null;
+  /** HTTP 오류 (서버 다운, 400/404 등) */
+  error: string | null;
+  sendCommand: (req: CommandRequest) => Promise<void>;
+  fetchInstalledApps: (serial: string) => Promise<InstalledApp[]>;
+  provisionUsb: (alias?: string) => Promise<ProvisionResult>;
+  clearFrames: (serial?: string) => void;
+  dismissResult: () => void;
+}
+
+/**
+ * 관제 서버와의 실시간 동기화.
+ *  - WS /dashboard : SNAPSHOT(최초 전체) → DEVICE_UPDATE(기기별 증분) / COMMAND_RESULT
+ *  - HTTP POST /api/commands : 명령 전송 (처리 완료 후 기기별 결과 반환)
+ * 끊기면 1s → 5s 백오프로 자동 재연결하며, 재연결 시 SNAPSHOT 으로 상태가 복구된다.
+ */
+export function useQuestSocket(): QuestSocket {
+  const [devices, setDevices] = useState<Record<string, DeviceSnapshot>>({});
+  const [frames, setFrames] = useState<Record<string, DeviceFrame>>({});
+  const [connected, setConnected] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [lastRun, setLastRun] = useState<CommandRun | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const attempt = useRef(0);
+
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let timer: number | undefined;
+    let disposed = false;
+
+    const open = () => {
+      if (disposed) return;
+      ws = new WebSocket(WS_URL);
+      ws.onopen = () => {
+        attempt.current = 0;
+        setConnected(true);
+      };
+      ws.onmessage = (ev) => {
+        let msg: DashboardMessage;
+        try {
+          msg = JSON.parse(ev.data as string) as DashboardMessage;
+        } catch {
+          return;
+        }
+        if (msg.type === 'SNAPSHOT') {
+          setDevices(Object.fromEntries(msg.devices.map((d) => [d.serial, d])));
+        } else if (msg.type === 'DEVICE_UPDATE') {
+          setDevices((prev) => ({ ...prev, [msg.device.serial]: msg.device }));
+        } else if (msg.type === 'DEVICE_FRAME') {
+          setFrames((prev) => ({
+            ...prev,
+            [msg.serial]: {
+              data: msg.data,
+              mimeType: msg.mimeType,
+              width: msg.width,
+              height: msg.height,
+              timestamp: msg.timestamp,
+            },
+          }));
+        } else if (msg.type === 'COMMAND_RESULT') {
+          setLastRun({ action: msg.action, at: Date.now(), results: msg.results });
+        }
+      };
+      ws.onclose = () => {
+        setConnected(false);
+        if (disposed) return;
+        const delay = Math.min(5_000, 1_000 * 2 ** Math.min(attempt.current++, 3));
+        timer = window.setTimeout(open, delay);
+      };
+      ws.onerror = () => ws?.close();
+    };
+
+    open();
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      ws?.close();
+    };
+  }, []);
+
+  const sendCommand = useCallback(async (req: CommandRequest) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`${API_URL}/api/commands`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(req),
+      });
+      const body = (await res.json()) as { results?: DeviceCommandResult[]; error?: string };
+      if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+      setLastRun({ action: req.action, at: Date.now(), results: body.results ?? [] });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const fetchInstalledApps = useCallback(async (serial: string): Promise<InstalledApp[]> => {
+    setError(null);
+    try {
+      const res = await fetch(`${API_URL}/api/commands`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ target: serial, action: 'LIST_APPS', params: {} }),
+      });
+      const body = (await res.json()) as { results?: DeviceCommandResult[]; error?: string };
+      if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+      const first = body.results?.[0];
+      if (!first?.success) throw new Error(first?.message ?? '앱 목록 조회 실패');
+      return JSON.parse(first.message) as InstalledApp[];
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return [];
+    }
+  }, []);
+
+  const provisionUsb = useCallback(async (alias?: string): Promise<ProvisionResult> => {
+    try {
+      const res = await fetch(`${API_URL}/api/provision`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ alias }),
+      });
+      return (await res.json()) as ProvisionResult;
+    } catch (e) {
+      return { ok: false, message: e instanceof Error ? e.message : String(e) };
+    }
+  }, []);
+
+  const clearFrames = useCallback((serial?: string) => {
+    if (!serial) {
+      setFrames({});
+      return;
+    }
+    setFrames((prev) => {
+      if (!(serial in prev)) return prev;
+      const next = { ...prev };
+      delete next[serial];
+      return next;
+    });
+  }, []);
+
+  const dismissResult = useCallback(() => {
+    setLastRun(null);
+    setError(null);
+  }, []);
+
+  const list = Object.values(devices).sort((a, b) =>
+    a.alias.localeCompare(b.alias, undefined, { numeric: true }),
+  );
+  return {
+    devices: list,
+    frames,
+    connected,
+    busy,
+    lastRun,
+    error,
+    sendCommand,
+    fetchInstalledApps,
+    provisionUsb,
+    clearFrames,
+    dismissResult,
+  };
+}

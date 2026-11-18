@@ -1,0 +1,11 @@
+/Library/
+/Temp/
+/Logs/
+/obj/
+/Builds/
+/UserSettings/
+*.csproj
+*.sln
+# unity-sdk/QuestMdmClient.cs 의 자동 복사본 (원본은 ../unity-sdk)
+/Assets/QuestMdm/QuestMdmClient.cs
+/Assets/QuestMdm/QuestMdmClient.cs.meta

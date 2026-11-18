@@ -1,0 +1,419 @@
+/**
+ * Meta Quest 원격 관제 시스템 v1.0 — 공통 통신 프로토콜 정의
+ *
+ * 이 파일이 Control Server 측의 단일 진실 공급원(Single Source of Truth)이다.
+ * Quest Agent(Kotlin) 측 대응 파일: quest-agent/app/src/main/java/com/questmdm/agent/protocol/Protocol.kt
+ * 상세 명세: docs/ARCHITECTURE.md
+ *
+ * 전송 방식: WebSocket Text Frame, 1 frame = 1 JSON object (UTF-8)
+ */
+
+// ─────────────────────────────────────────────────────────────
+// 공통 상수
+// ─────────────────────────────────────────────────────────────
+
+export const PROTOCOL_VERSION = '1.0' as const;
+
+/** Agent → Server Telemetry 송신 주기 */
+export const TELEMETRY_INTERVAL_MS = 3_000;
+
+/** CommandRouter: Agent ACK 대기 시간. 초과 시 ADB 폴백 */
+export const COMMAND_ACK_TIMEOUT_MS = 3_000;
+
+/** 마지막 Telemetry 수신 후 이 시간이 지나면 OFFLINE 판정 (Telemetry 3회 누락) */
+export const DEVICE_OFFLINE_TIMEOUT_MS = 10_000;
+
+/** 전체 기기 대상 지정자 */
+export const TARGET_ALL = 'ALL' as const;
+
+/** Wi-Fi RSSI 측정 불가 시 Agent 가 보내는 값 (Android WifiInfo.INVALID_RSSI) */
+export const INVALID_RSSI = -127;
+
+/** Agent ↔ Unity 앱 로컬 IPC 포트 (127.0.0.1 전용) */
+export const LOCAL_SDK_PORT = 29000;
+
+// ─────────────────────────────────────────────────────────────
+// 1. TELEMETRY (Quest Agent → Control Server, 3초 주기)
+// ─────────────────────────────────────────────────────────────
+
+export interface DeviceInfo {
+  /** ADB 시리얼 (예: "1WMHH812345678"). ADB 폴백 시 기기 식별 키 */
+  serial: string;
+  /** 현재 Wi-Fi IPv4. 무선 ADB 접속 주소로 사용 */
+  ip: string;
+  /** 관리자 지정 별칭 (예: "Quest-01") */
+  alias: string;
+  /** 배터리 잔량 0~100 (%) */
+  battery: number;
+  isCharging: boolean;
+  /** 배터리 온도 (°C, 소수점 1자리) */
+  temperature: number;
+  /** Wi-Fi 신호 세기 (dBm). 측정 불가 시 INVALID_RSSI(-127) */
+  wifiRssi: number;
+  /** 화면 켜짐(착용/활성) 여부 */
+  screenOn?: boolean;
+  /** 메모리 사용률 (%) */
+  ramUsedPct?: number;
+  /** 내부 저장공간 여유 용량 (GB) */
+  storageFreeGb?: number;
+  /** Wi-Fi 링크 속도 (Mbps) */
+  wifiLinkMbps?: number;
+  /** Wi-Fi 주파수 (MHz, 5000대=5GHz, 2400대=2.4GHz) */
+  wifiFreqMhz?: number;
+  /** 미디어 볼륨 (%) */
+  volumePct?: number;
+}
+
+export interface AppState {
+  /** 현재 최상단(포그라운드) 패키지명. 판정 불가 시 "" */
+  foregroundPackage: string;
+  /** Soft Kiosk 활성화 여부 */
+  kioskLocked: boolean;
+  /** Unity SDK(QuestMdmClient) 가 127.0.0.1:29000에 연결되어 Ping 중인지 여부 */
+  sdkConnected: boolean;
+}
+
+export interface TelemetryMessage {
+  type: 'TELEMETRY';
+  /** Unix epoch **초** 단위 */
+  timestamp: number;
+  device: DeviceInfo;
+  appState: AppState;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 2. COMMAND (Control Server → Quest Agent)
+// ─────────────────────────────────────────────────────────────
+
+export const COMMAND_ACTIONS = [
+  'LAUNCH_APP',
+  'STOP_APP',
+  'SET_KIOSK',
+  'SET_MIRROR',
+  'SET_ALIAS',
+  'LIST_APPS',
+  'WAKE_UP',
+  'REBOOT_DEVICE',
+] as const;
+
+export type CommandAction = (typeof COMMAND_ACTIONS)[number];
+
+/**
+ * 명령 대상.
+ *  - "ALL"               : 연결된 전체 기기
+ *  - "<serial>"          : 단일 기기
+ *  - ["<serial>", ...]   : 복수 기기
+ */
+export type CommandTarget = typeof TARGET_ALL | string | string[];
+
+export interface CommandParams {
+  /** LAUNCH_APP / STOP_APP / SET_KIOSK 대상 패키지 */
+  packageName?: string;
+  /** SET_KIOSK: 필수. LAUNCH_APP: 선택 (true=실행과 동시에 Kiosk 고정, false=Kiosk 해제) */
+  enableKiosk?: boolean;
+  /** LAUNCH_APP: 선택. Unity SDK 연결 시 해당 씬 인덱스로 전환 */
+  sceneIndex?: number;
+  /** SET_MIRROR: 미러링 활성 여부 */
+  enabled?: boolean;
+  /** SET_MIRROR: 초당 프레임 (기본 1, 집중 보기 10) */
+  fps?: number;
+  /** SET_MIRROR: 가로 해상도 (기본 320, 집중 보기 640) */
+  width?: number;
+  /** SET_MIRROR: 세로 해상도 (기본 180, 집중 보기 360) */
+  height?: number;
+  /** SET_MIRROR: JPEG 품질 1~100 (기본 50) */
+  quality?: number;
+  /** SET_ALIAS: 기기 별칭 변경 */
+  alias?: string;
+}
+
+export interface CommandMessage {
+  type: 'COMMAND';
+  /** UUID v4. ACK 매칭 키 */
+  commandId: string;
+  target: CommandTarget;
+  action: CommandAction;
+  params: CommandParams;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3. COMMAND_ACK (Quest Agent → Control Server) — v1.0 확장 메시지
+//    CommandRouter 의 "Agent 우선 → 3초 타임아웃 시 ADB 폴백" 판정에 필수.
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * SUCCESS     : Agent 가 처리 완료
+ * FAILED      : Agent 가 시도했으나 실패 → Router 가 ADB 폴백 가능 여부 판단
+ * UNSUPPORTED : Agent 권한으로 불가능 (force-stop, reboot 등) → 즉시 ADB 폴백
+ * (ACK 미수신 3초 경과 = TIMEOUT → ADB 폴백)
+ */
+export type CommandAckStatus = 'SUCCESS' | 'FAILED' | 'UNSUPPORTED';
+
+export interface CommandAckMessage {
+  type: 'COMMAND_ACK';
+  commandId: string;
+  serial: string;
+  action: CommandAction | string;
+  status: CommandAckStatus;
+  message: string;
+  /** Unix epoch 초 */
+  timestamp: number;
+}
+
+export interface FrameMessage {
+  type: 'FRAME';
+  serial: string;
+  timestamp: number;
+  width: number;
+  height: number;
+  /** Base64 인코딩된 JPEG 이미지 */
+  data: string;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 메시지 유니온
+// ─────────────────────────────────────────────────────────────
+
+export type AgentToServerMessage = TelemetryMessage | CommandAckMessage | FrameMessage;
+export type ServerToAgentMessage = CommandMessage;
+
+// ─────────────────────────────────────────────────────────────
+// 실행 경로 매트릭스 (CommandRouter 가 참조)
+// ─────────────────────────────────────────────────────────────
+
+export type ExecutionPath =
+  /** Agent 전용. ADB 대체 수단 없음 */
+  | 'AGENT_ONLY'
+  /** Agent 우선, TIMEOUT/FAILED/UNSUPPORTED 시 ADB 폴백 */
+  | 'AGENT_THEN_ADB'
+  /** Agent 에 ACK 만 받고(UNSUPPORTED 예상) 즉시 ADB 실행 */
+  | 'ADB_PREFERRED';
+
+export const EXECUTION_MATRIX: Record<CommandAction, ExecutionPath> = {
+  LAUNCH_APP: 'AGENT_THEN_ADB',
+  STOP_APP: 'AGENT_THEN_ADB',
+  SET_KIOSK: 'AGENT_ONLY',
+  SET_MIRROR: 'AGENT_ONLY',
+  SET_ALIAS: 'AGENT_ONLY',
+  LIST_APPS: 'AGENT_ONLY',
+  WAKE_UP: 'AGENT_THEN_ADB',
+  REBOOT_DEVICE: 'ADB_PREFERRED',
+};
+
+/** ADB 폴백 시 실행할 shell 명령 (Phase 2 AdbBackupExecutor 에서 사용) */
+export function adbFallbackShell(action: CommandAction, params: CommandParams): string | null {
+  const pkg = params.packageName;
+  switch (action) {
+    case 'LAUNCH_APP':
+      return pkg ? `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1` : null;
+    case 'STOP_APP':
+      return pkg ? `am force-stop ${pkg}` : null;
+    case 'WAKE_UP':
+      return 'input keyevent KEYCODE_WAKEUP';
+    case 'REBOOT_DEVICE':
+      return 'reboot';
+    case 'SET_KIOSK':
+    case 'SET_MIRROR':
+    case 'SET_ALIAS':
+    case 'LIST_APPS':
+      return null; // Agent 전용 — ADB 대체 불가
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 런타임 검증 (신뢰할 수 없는 WebSocket 입력 파싱용)
+// ─────────────────────────────────────────────────────────────
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
+
+export function isCommandAction(v: unknown): v is CommandAction {
+  return isStr(v) && (COMMAND_ACTIONS as readonly string[]).includes(v);
+}
+
+export function isTelemetryMessage(v: unknown): v is TelemetryMessage {
+  if (!isObj(v) || v.type !== 'TELEMETRY' || !isNum(v.timestamp)) return false;
+  const d = v.device;
+  const a = v.appState;
+  return (
+    isObj(d) &&
+    isStr(d.serial) && d.serial.length > 0 &&
+    isStr(d.ip) &&
+    isStr(d.alias) &&
+    isNum(d.battery) &&
+    isBool(d.isCharging) &&
+    isNum(d.temperature) &&
+    isNum(d.wifiRssi) &&
+    isObj(a) &&
+    isStr(a.foregroundPackage) &&
+    isBool(a.kioskLocked) &&
+    isBool(a.sdkConnected)
+  );
+}
+
+export function isCommandAckMessage(v: unknown): v is CommandAckMessage {
+  return (
+    isObj(v) &&
+    v.type === 'COMMAND_ACK' &&
+    isStr(v.commandId) &&
+    isStr(v.serial) &&
+    isStr(v.action) &&
+    (v.status === 'SUCCESS' || v.status === 'FAILED' || v.status === 'UNSUPPORTED') &&
+    isStr(v.message) &&
+    isNum(v.timestamp)
+  );
+}
+
+export function isFrameMessage(v: unknown): v is FrameMessage {
+  return (
+    isObj(v) &&
+    v.type === 'FRAME' &&
+    isStr(v.serial) && v.serial.length > 0 &&
+    isNum(v.timestamp) &&
+    isNum(v.width) &&
+    isNum(v.height) &&
+    isStr(v.data)
+  );
+}
+
+function isParamsObj(p: unknown): boolean {
+  return (
+    isObj(p) &&
+    (p.packageName === undefined || isStr(p.packageName)) &&
+    (p.enableKiosk === undefined || isBool(p.enableKiosk)) &&
+    (p.sceneIndex === undefined || (isNum(p.sceneIndex) && Number.isInteger(p.sceneIndex))) &&
+    (p.enabled === undefined || isBool(p.enabled)) &&
+    (p.fps === undefined || isNum(p.fps)) &&
+    (p.width === undefined || isNum(p.width)) &&
+    (p.height === undefined || isNum(p.height)) &&
+    (p.quality === undefined || isNum(p.quality)) &&
+    (p.alias === undefined || isStr(p.alias))
+  );
+}
+
+export function isCommandMessage(v: unknown): v is CommandMessage {
+  if (!isObj(v) || v.type !== 'COMMAND' || !isStr(v.commandId) || !isCommandAction(v.action)) {
+    return false;
+  }
+  const t = v.target;
+  const targetOk = isStr(t) || (Array.isArray(t) && t.every(isStr));
+  return targetOk && isParamsObj(v.params);
+}
+
+/** Agent 로부터 수신한 raw 문자열을 파싱. 규격 위반 시 null */
+export function parseAgentMessage(raw: string): AgentToServerMessage | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (isTelemetryMessage(data)) return data;
+  if (isCommandAckMessage(data)) return data;
+  if (isFrameMessage(data)) return data;
+  return null;
+}
+
+/** 대상 판정 헬퍼 (Agent 측 로직과 동일 규칙) */
+export function isTargeted(target: CommandTarget, serial: string): boolean {
+  if (Array.isArray(target)) return target.includes(TARGET_ALL) || target.includes(serial);
+  return target === TARGET_ALL || target === serial;
+}
+
+// ─────────────────────────────────────────────────────────────
+// Local SDK IPC (Quest Agent ↔ Unity 앱, 127.0.0.1:29000, 줄 단위 JSON)
+// ─────────────────────────────────────────────────────────────
+
+export type SdkToAgentMessage =
+  | { type: 'HELLO'; packageName: string; sdkVersion: string }
+  | { type: 'PING'; timestamp: number }
+  | { type: 'FRAME'; timestamp: number; width: number; height: number; data: string };
+
+export type AgentToSdkMessage =
+  | { type: 'PONG'; timestamp: number }
+  | { type: 'LOAD_SCENE'; sceneIndex: number }
+  | { type: 'SET_MIRROR'; enabled: boolean; fps?: number; width?: number; height?: number; quality?: number }
+  | { type: 'QUIT' };
+
+// ─────────────────────────────────────────────────────────────
+// Dashboard 채널 (Control Server ↔ Admin Dashboard)
+//   WS  : ws://<server>:8080/dashboard   (서버 → 대시보드 푸시 전용)
+//   HTTP: http://<server>:3000/api/...   (대시보드 → 서버 명령/조회)
+// ─────────────────────────────────────────────────────────────
+
+export type DeviceStatus = 'ONLINE' | 'OFFLINE';
+
+/** Telemetry 를 평탄화 + 서버 판정 필드(status/lastSeen/agentConnected)를 덧붙인 UI 용 기기 상태 */
+export interface DeviceSnapshot {
+  serial: string;
+  ip: string;
+  alias: string;
+  battery: number;
+  isCharging: boolean;
+  temperature: number;
+  wifiRssi: number;
+  screenOn?: boolean;
+  ramUsedPct?: number;
+  storageFreeGb?: number;
+  wifiLinkMbps?: number;
+  wifiFreqMhz?: number;
+  volumePct?: number;
+  foregroundPackage: string;
+  kioskLocked: boolean;
+  sdkConnected: boolean;
+  /** 마지막 TELEMETRY 수신 후 DEVICE_OFFLINE_TIMEOUT_MS 이내면 ONLINE */
+  status: DeviceStatus;
+  /** 서버 수신 시각 (epoch ms) */
+  lastSeen: number;
+  /** Agent WebSocket 이 현재 열려 있는지 */
+  agentConnected: boolean;
+}
+
+/** 실제로 명령을 수행한 경로 */
+export type ExecutionRoute = 'AGENT' | 'ADB' | 'NONE';
+
+/** Agent 단계 결과. TIMEOUT=ACK 3초 무응답, OFFLINE=Agent 소켓 없음, null=Agent 를 거치지 않음 */
+export type AgentOutcome = CommandAckStatus | 'TIMEOUT' | 'OFFLINE' | null;
+
+export interface DeviceCommandResult {
+  serial: string;
+  alias: string;
+  action: CommandAction;
+  route: ExecutionRoute;
+  success: boolean;
+  agentOutcome: AgentOutcome;
+  message: string;
+  durationMs: number;
+}
+
+/** POST /api/commands 요청 본문 */
+export interface CommandRequest {
+  target: CommandTarget;
+  action: CommandAction;
+  params?: CommandParams;
+}
+
+export type DashboardMessage =
+  | { type: 'SNAPSHOT'; devices: DeviceSnapshot[] }
+  | { type: 'DEVICE_UPDATE'; device: DeviceSnapshot }
+  | {
+      type: 'DEVICE_FRAME';
+      serial: string;
+      timestamp: number;
+      width: number;
+      height: number;
+      mimeType?: 'image/jpeg' | 'image/png';
+      data: string;
+    }
+  | { type: 'COMMAND_RESULT'; action: CommandAction; results: DeviceCommandResult[] };
+
+export function isCommandRequest(v: unknown): v is CommandRequest {
+  if (!isObj(v) || !isCommandAction(v.action)) return false;
+  const t = v.target;
+  if (!(isStr(t) || (Array.isArray(t) && t.length > 0 && t.every(isStr)))) return false;
+  if (v.params === undefined) return true;
+  return isParamsObj(v.params);
+}

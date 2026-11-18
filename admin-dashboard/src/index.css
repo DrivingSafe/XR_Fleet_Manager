@@ -1,0 +1,18 @@
+@import 'tailwindcss';
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background: #0b1020;
+  color: #e2e8f0;
+  font-family: ui-sans-serif, system-ui, 'Segoe UI', 'Malgun Gothic', sans-serif;
+}
+
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgb(52 211 153 / 0.5); }
+  100% { box-shadow: 0 0 0 7px rgb(52 211 153 / 0); }
+}
+.live-dot { animation: pulse-ring 1.8s ease-out infinite; }

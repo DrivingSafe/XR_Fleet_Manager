@@ -1,0 +1,23 @@
+# ninja log v5
+2	17276	8165799144699151	GameActivity/CMakeFiles/game.dir/UGAApplication.cpp.o	b875741352458fb6
+240	2016	8165798992248926	FramePacing/CMakeFiles/swappywrapper.dir/UnitySwappyWrapper.cpp.o	a15441933916d2e1
+29	17036	8165799125205203	GameActivity/CMakeFiles/game.dir/UGADebug.cpp.o	3dbfc69ec68486c8
+167	17020	8165799122170681	GameActivity/CMakeFiles/game.dir/UGAInputMotionEvent.cpp.o	28de9522869a330f
+2025	3551	8165799007589716	D:/Develop/XR Fleet management/quest-mdm-system/unity-sdk-test/Library/Bee/Android/Prj/IL2CPP/Gradle/unityLibrary/build/intermediates/cxx/Debug/3c242e1y/obj/arm64-v8a/libswappywrapper.so	42d10dc1b25b1aad
+137	16247	8165799121061460	GameActivity/CMakeFiles/game.dir/UGAInputKeyEvent.cpp.o	8b5935245eb9a89d
+109	16999	8165799121795577	GameActivity/CMakeFiles/game.dir/UGAEntry.cpp.o	fca8dcbf57d2b60b
+203	17048	8165799139683992	GameActivity/CMakeFiles/game.dir/UGASoftKeyboard.cpp.o	e0812f522ec5cde2
+60	17008	8165799122122251	GameActivity/CMakeFiles/game.dir/UGAConfiguration.cpp.o	7855c731a61f114b
+87	17074	8165799140524280	GameActivity/CMakeFiles/game.dir/UGAInput.cpp.o	635ed554141a38bb
+17279	17975	8165799152248319	D:/Develop/XR Fleet management/quest-mdm-system/unity-sdk-test/Library/Bee/Android/Prj/IL2CPP/Gradle/unityLibrary/build/intermediates/cxx/Debug/3c242e1y/obj/arm64-v8a/libgame.so	8bb6c65dbed2bfab
+699	4776	8165987554747290	FramePacing/CMakeFiles/swappywrapper.dir/UnitySwappyWrapper.cpp.o	a15441933916d2e1
+4779	6946	8165987574302808	D:/Develop/XR Fleet management/quest-mdm-system/unity-sdk-test/Library/Bee/Android/Prj/IL2CPP/Gradle/unityLibrary/build/intermediates/cxx/Debug/3c242e1y/obj/arm64-v8a/libswappywrapper.so	42d10dc1b25b1aad
+231	14386	8165987650663773	GameActivity/CMakeFiles/game.dir/UGAEntry.cpp.o	fca8dcbf57d2b60b
+447	14397	8165987650848569	GameActivity/CMakeFiles/game.dir/UGAInputKeyEvent.cpp.o	8b5935245eb9a89d
+108	14452	8165987651186002	GameActivity/CMakeFiles/game.dir/UGAConfiguration.cpp.o	7855c731a61f114b
+289	14469	8165987651571001	GameActivity/CMakeFiles/game.dir/UGAInputMotionEvent.cpp.o	28de9522869a330f
+54	14593	8165987652949495	GameActivity/CMakeFiles/game.dir/UGADebug.cpp.o	3dbfc69ec68486c8
+358	15029	8165987657480231	GameActivity/CMakeFiles/game.dir/UGAInput.cpp.o	635ed554141a38bb
+159	15131	8165987658470062	GameActivity/CMakeFiles/game.dir/UGAApplication.cpp.o	b875741352458fb6
+559	15253	8165987659773065	GameActivity/CMakeFiles/game.dir/UGASoftKeyboard.cpp.o	e0812f522ec5cde2
+15253	15657	8165987663939132	D:/Develop/XR Fleet management/quest-mdm-system/unity-sdk-test/Library/Bee/Android/Prj/IL2CPP/Gradle/unityLibrary/build/intermediates/cxx/Debug/3c242e1y/obj/arm64-v8a/libgame.so	8bb6c65dbed2bfab

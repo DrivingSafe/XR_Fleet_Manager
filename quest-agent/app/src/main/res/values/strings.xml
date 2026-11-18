@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Quest MDM Agent</string>
+    <string name="notification_channel_name">Quest MDM Agent</string>
+    <string name="notification_title">Quest MDM Agent 실행 중</string>
+    <string name="notification_text">관제 서버와 연결을 유지하고 있습니다</string>
+</resources>

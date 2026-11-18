@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- ── 네트워크: 관제 서버 WebSocket + 127.0.0.1:29000 로컬 SDK 서버 ── -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- ── 상주: 슬립 중에도 CPU/Wi-Fi 유지 ── -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- ── 부팅 자동 시작 + 포그라운드 서비스 ── -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- targetSdk 34+ 대비: specialUse 타입은 BOOT_COMPLETED 에서 시작 가능 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- ── Soft Kiosk ──
+         SYSTEM_ALERT_WINDOW : 백그라운드에서 startActivity() 허용 (Android 10+ BAL 제한 예외)
+                               → adb shell appops set com.questmdm.agent SYSTEM_ALERT_WINDOW allow
+         PACKAGE_USAGE_STATS : UsageStatsManager 로 포그라운드 패키지 조회
+                               → adb shell appops set com.questmdm.agent GET_USAGE_STATS allow
+         QUERY_ALL_PACKAGES  : Android 11+ 패키지 가시성 (설치 여부 확인 / 실행 Intent 조회) -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <!-- 패키지 가시성 이중 보장: QUERY_ALL_PACKAGES 와 별개로 실행 가능한 앱(2D LAUNCHER / VR 카테고리)을
+         queries 에 선언. (참고: Quest 는 다중 사용자 — 다른 사용자(User 10 등)에만 설치된 앱은
+         Agent(User 0) 에서 '미설치' 로 보이는 것이 정상) -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="com.oculus.intent.category.VR" />
+        </intent>
+    </queries>
+
+    <!-- Quest: 2D 패널 앱. VR 헤드트래킹 불필요 -->
+    <uses-feature
+        android:name="android.hardware.vr.headtracking"
+        android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
+        tools:targetApi="34">
+        <!-- usesCleartextTraffic: 로컬망 ws:// (비TLS) 접속 허용. OkHttp 는 이 정책을 따른다. -->
+
+        <!-- 프로비저닝/수동 기동용 무화면 Activity.
+             adb shell am start -n com.questmdm.agent/.MainActivity
+                 - -es serverUrl ws://192.168.0.10:8080 - -es alias Quest-01 - -es serial <SERIAL>
+             최초 1회 실행으로 앱이 'stopped state' 에서 벗어나야 BOOT_COMPLETED 를 수신한다. -->
+        <activity
+            android:name=".MainActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".service.AgentForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Enterprise device fleet management agent: telemetry, remote app control and kiosk enforcement" />
+        </service>
+
+        <receiver
+            android:name=".receiver.BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+            <intent-filter>
+                <!-- APK 재설치(업데이트) 직후 서비스 자동 재기동 -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

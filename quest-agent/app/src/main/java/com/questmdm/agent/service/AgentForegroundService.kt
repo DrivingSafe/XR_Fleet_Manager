@@ -1,0 +1,653 @@
+package com.questmdm.agent.service
+
+import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.StatFs
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.questmdm.agent.R
+import com.questmdm.agent.config.AgentConfig
+import com.questmdm.agent.ipc.LocalSdkServer
+import com.questmdm.agent.protocol.Protocol
+import com.questmdm.agent.protocol.Protocol.booleanOrNull
+import com.questmdm.agent.protocol.Protocol.intOrNull
+import com.questmdm.agent.protocol.Protocol.stringOrNull
+import com.questmdm.agent.watchdog.SoftKioskManager
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.Inet4Address
+import java.util.concurrent.TimeUnit
+import kotlin.random.Random
+
+/**
+ * Quest MDM Agent 상주 서비스.
+ *
+ *  - PARTIAL_WAKE_LOCK + WifiLock(HIGH_PERF): 슬립 중에도 CPU / Wi-Fi 유지
+ *  - OkHttp WebSocket: 지수 백오프(1s→30s) 자동 재연결, 10s ping, 네트워크 복귀 시 즉시 재연결
+ *  - 3초 주기 TELEMETRY 송신 (+ 연결 직후 / 상태 변화 즉시 송신)
+ *  - COMMAND 수신 → 처리 → COMMAND_ACK 응답 (서버 CommandRouter 의 ADB 폴백 판정 근거)
+ *
+ * 스레드 모델: 웹소켓/명령/Kiosk/Telemetry 는 전부 단일 워커 스레드(HandlerThread)에서 직렬 처리.
+ */
+class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkServer.Listener {
+
+    companion object {
+        private const val TAG = "QMdmAgent"
+
+        const val ACTION_START = "com.questmdm.agent.action.START"
+        const val ACTION_RECONNECT = "com.questmdm.agent.action.RECONNECT"
+
+        private const val NOTIFICATION_CHANNEL_ID = "questmdm_agent"
+        private const val NOTIFICATION_ID = 1001
+
+        private const val RECONNECT_BASE_MS = 1_000L
+        private const val RECONNECT_MAX_MS = 30_000L
+        /** LAUNCH_APP 실행 후 Resumed 확인 폴링 (총 대기는 서버 ACK 타임아웃 3s 이내) */
+        private const val LAUNCH_VERIFY_INTERVAL_MS = 300L
+        private const val LAUNCH_VERIFY_DEADLINE_MS = 2_400L
+
+        fun start(context: Context, action: String = ACTION_START) {
+            val intent = Intent(context, AgentForegroundService::class.java).setAction(action)
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+
+    private data class CommandResult(val status: String, val message: String) {
+        companion object {
+            fun success(msg: String = "ok") = CommandResult(Protocol.AckStatus.SUCCESS, msg)
+            fun failed(msg: String) = CommandResult(Protocol.AckStatus.FAILED, msg)
+            fun unsupported(msg: String) = CommandResult(Protocol.AckStatus.UNSUPPORTED, msg)
+        }
+    }
+
+    private lateinit var config: AgentConfig
+    private lateinit var workerThread: HandlerThread
+    private lateinit var worker: Handler
+    private lateinit var kiosk: SoftKioskManager
+    private lateinit var sdkServer: LocalSdkServer
+
+    private lateinit var connectivity: ConnectivityManager
+    private lateinit var wifiManager: WifiManager
+    private lateinit var powerManager: PowerManager
+    private lateinit var activityManager: ActivityManager
+    private lateinit var audioManager: AudioManager
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val okHttp: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)      // WebSocket: 무제한 (ping 으로 생존 확인)
+        .pingInterval(10, TimeUnit.SECONDS)         // 응답 없으면 onFailure → 재연결
+        .retryOnConnectionFailure(true)
+        .build()
+
+    // ── 워커 스레드 전용 상태 ──
+    private var webSocket: WebSocket? = null
+    private var connectionGeneration = 0
+    private var reconnectAttempt = 0
+    private var reconnectScheduled = false
+
+    @Volatile private var wsConnected = false
+
+    private val telemetryTick = object : Runnable {
+        override fun run() {
+            sendTelemetry()
+            worker.postDelayed(this, Protocol.TELEMETRY_INTERVAL_MS)
+        }
+    }
+
+    private val reconnectRunnable = Runnable {
+        reconnectScheduled = false
+        connect()
+    }
+
+    // ═══════════════════════════════════════════ Service lifecycle
+
+    override fun onCreate() {
+        super.onCreate()
+        config = AgentConfig(this)
+        connectivity = getSystemService(ConnectivityManager::class.java)
+        wifiManager = applicationContext.getSystemService(WifiManager::class.java)
+        powerManager = getSystemService(PowerManager::class.java)
+        activityManager = getSystemService(ActivityManager::class.java)
+        audioManager = getSystemService(AudioManager::class.java)
+
+        startInForeground()
+        acquireLocks()
+
+        workerThread = HandlerThread("questmdm-agent").apply { start() }
+        worker = Handler(workerThread.looper)
+
+        kiosk = SoftKioskManager(this, worker, config, this)
+        sdkServer = LocalSdkServer(Protocol.LOCAL_SDK_PORT, this)
+
+        sdkServer.start()
+        worker.post { kiosk.start() }
+        registerNetworkCallback()
+        worker.post { connect() }
+        worker.postDelayed(telemetryTick, Protocol.TELEMETRY_INTERVAL_MS)
+
+        Log.i(TAG, "Agent started: serial=${config.serial}, alias=${config.alias}, server=${config.serverUrl}")
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // startForegroundService() 호출마다 startForeground() 가 보장되어야 함 (중복 호출 무해)
+        startInForeground()
+        if (intent?.action == ACTION_RECONNECT) {
+            Log.i(TAG, "Reconnect requested (server=${config.serverUrl})")
+            worker.post { reconnectNow() }
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        Log.w(TAG, "Agent service destroyed")
+        worker.removeCallbacksAndMessages(null)
+        kiosk.stop()
+        sdkServer.stop()
+        networkCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+
+        val ws = webSocket
+        connectionGeneration++              // 이후 콜백 무시
+        webSocket = null
+        wsConnected = false
+        ws?.close(1001, "agent service stopped")
+
+        workerThread.quitSafely()
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    // ═══════════════════════════════════════════ Foreground / Locks
+
+    private fun startInForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                getString(R.string.notification_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply { setShowBadge(false) }
+        )
+        val notification: Notification = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(getString(R.string.notification_text))
+            .setOngoing(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else 0
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireLocks() {
+        if (wakeLock == null) {
+            wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "QuestMdm:AgentCpu").apply {
+                setReferenceCounted(false)
+                acquire()   // 서비스 생존 기간 동안 유지 (onDestroy 에서 해제)
+            }
+        }
+        if (wifiLock == null) {
+            @Suppress("DEPRECATION")
+            wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "QuestMdm:AgentWifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        Log.i(TAG, "WakeLock held=${wakeLock?.isHeld}, WifiLock held=${wifiLock?.isHeld}, " +
+            "ignoringBatteryOpt=${powerManager.isIgnoringBatteryOptimizations(packageName)}")
+    }
+
+    private fun releaseLocks() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        wifiLock = null
+    }
+
+    private fun registerNetworkCallback() {
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                Log.i(TAG, "Network available: $network")
+                worker.post { if (!wsConnected) reconnectNow() }
+            }
+
+            override fun onLost(network: Network) {
+                Log.w(TAG, "Network lost: $network")
+            }
+        }
+        connectivity.registerDefaultNetworkCallback(cb)
+        networkCallback = cb
+    }
+
+    // ═══════════════════════════════════════════ WebSocket (worker thread)
+
+    private fun connect() {
+        if (webSocket != null) return     // 연결 중이거나 연결됨
+        val url = config.serverUrl
+        val request = try {
+            Request.Builder().url(url).build()
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "Invalid serverUrl: $url")
+            scheduleReconnect()
+            return
+        }
+        val gen = ++connectionGeneration
+        Log.i(TAG, "Connecting to $url (gen=$gen, attempt=$reconnectAttempt)")
+        webSocket = okHttp.newWebSocket(request, SocketListener(gen))
+    }
+
+    private fun reconnectNow() {
+        worker.removeCallbacks(reconnectRunnable)
+        reconnectScheduled = false
+        reconnectAttempt = 0
+        val old = webSocket
+        connectionGeneration++              // 기존 소켓 콜백 무효화
+        webSocket = null
+        wsConnected = false
+        old?.cancel()
+        connect()
+    }
+
+    private fun scheduleReconnect() {
+        if (reconnectScheduled) return
+        val exp = RECONNECT_BASE_MS shl reconnectAttempt.coerceAtMost(5)
+        val delay = exp.coerceAtMost(RECONNECT_MAX_MS) + Random.nextLong(0, 500)
+        reconnectAttempt++
+        reconnectScheduled = true
+        Log.i(TAG, "Reconnect in ${delay}ms")
+        worker.postDelayed(reconnectRunnable, delay)
+    }
+
+    private fun onSocketDown(gen: Int, reason: String) {
+        if (gen != connectionGeneration) return
+        Log.w(TAG, "WebSocket down: $reason")
+        wsConnected = false
+        webSocket = null
+        scheduleReconnect()
+    }
+
+    private inner class SocketListener(private val gen: Int) : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            worker.post {
+                if (gen != connectionGeneration) return@post
+                Log.i(TAG, "WebSocket connected (gen=$gen)")
+                wsConnected = true
+                reconnectAttempt = 0
+                sendTelemetry()             // 연결 즉시 1회 송신 → 서버에 기기 등록
+            }
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            worker.post {
+                if (gen != connectionGeneration) return@post
+                handleServerMessage(text)
+            }
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            worker.post { onSocketDown(gen, "closed code=$code reason=$reason") }
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            worker.post { onSocketDown(gen, "failure ${t.javaClass.simpleName}: ${t.message}") }
+        }
+    }
+
+    private fun send(json: JSONObject): Boolean {
+        val ws = webSocket ?: return false
+        if (!wsConnected) return false
+        return ws.send(json.toString())
+    }
+
+    // ═══════════════════════════════════════════ Telemetry
+
+    private fun sendTelemetry() {
+        if (!wsConnected) return
+        try {
+            send(buildTelemetry())
+        } catch (e: Exception) {
+            Log.e(TAG, "Telemetry build/send failed", e)
+        }
+    }
+
+    private fun buildTelemetry(): JSONObject {
+        val batteryIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val battery = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
+        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val plugged = batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL || plugged != 0
+        val tempTenths = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+
+        val mem = ActivityManager.MemoryInfo()
+        activityManager.getMemoryInfo(mem)
+        val ramUsedPct = if (mem.totalMem > 0L) (((mem.totalMem - mem.availMem) * 100L) / mem.totalMem).toInt() else -1
+
+        val stat = StatFs(Environment.getDataDirectory().path)
+        val storageFreeGb = Math.round((stat.availableBytes / 1_073_741_824.0) * 10.0) / 10.0
+
+        @Suppress("DEPRECATION")
+        val wifiInfo = wifiManager.connectionInfo
+        val wifiLinkMbps = wifiInfo?.linkSpeed ?: -1
+        val wifiFreqMhz = wifiInfo?.frequency ?: -1
+
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val volumePct = if (maxVol > 0) (curVol * 100 / maxVol) else -1
+
+        return Protocol.telemetry(
+            serial = config.serial,
+            ip = currentIpv4(),
+            alias = config.alias,
+            battery = battery,
+            isCharging = isCharging,
+            temperature = tempTenths / 10.0,
+            wifiRssi = currentRssi(),
+            screenOn = powerManager.isInteractive,
+            ramUsedPct = ramUsedPct,
+            storageFreeGb = storageFreeGb,
+            wifiLinkMbps = wifiLinkMbps,
+            wifiFreqMhz = wifiFreqMhz,
+            volumePct = volumePct,
+            foregroundPackage = kiosk.currentForeground ?: "",
+            kioskLocked = kiosk.isLocked,
+            sdkConnected = sdkServer.isConnected,
+        )
+    }
+
+    private fun currentIpv4(): String {
+        val network = connectivity.activeNetwork ?: return "0.0.0.0"
+        val props = connectivity.getLinkProperties(network) ?: return "0.0.0.0"
+        return props.linkAddresses
+            .map { it.address }
+            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+            ?.hostAddress ?: "0.0.0.0"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentRssi(): Int {
+        val rssi = wifiManager.connectionInfo?.rssi ?: return Protocol.INVALID_RSSI
+        return if (rssi <= Protocol.INVALID_RSSI || rssi >= 0) Protocol.INVALID_RSSI else rssi
+    }
+
+    // ═══════════════════════════════════════════ Command handling (worker thread)
+
+    private fun handleServerMessage(text: String) {
+        val json = try { JSONObject(text) } catch (e: Exception) {
+            Log.w(TAG, "Non-JSON message ignored: $text")
+            return
+        }
+        when (json.optString("type")) {
+            Protocol.TYPE_COMMAND -> handleCommand(json)
+            else -> Log.d(TAG, "Unhandled message type: ${json.optString("type")}")
+        }
+    }
+
+    private fun isTargeted(target: Any?): Boolean {
+        val serial = config.serial
+        return when (target) {
+            null, JSONObject.NULL -> true
+            is String -> target == Protocol.TARGET_ALL || target == serial
+            is JSONArray -> (0 until target.length()).any {
+                val t = target.optString(it)
+                t == Protocol.TARGET_ALL || t == serial
+            }
+            else -> false
+        }
+    }
+
+    private fun handleCommand(json: JSONObject) {
+        val commandId = json.stringOrNull("commandId") ?: run {
+            Log.w(TAG, "COMMAND without commandId ignored")
+            return
+        }
+        if (!isTargeted(json.opt("target"))) return
+
+        val action = json.optString("action")
+        val params = json.optJSONObject("params") ?: JSONObject()
+        Log.i(TAG, "COMMAND $commandId: $action $params")
+
+        val reply: (CommandResult) -> Unit = { result ->
+            Log.i(TAG, "ACK $commandId: ${result.status} (${result.message})")
+            send(Protocol.commandAck(commandId, config.serial, action, result.status, result.message))
+            sendTelemetry()     // 상태 변화 즉시 반영
+        }
+
+        try {
+            when (action) {
+                Protocol.Action.LAUNCH_APP -> doLaunchApp(params, reply)
+                Protocol.Action.STOP_APP -> reply(doStopApp(params))
+                Protocol.Action.SET_KIOSK -> reply(doSetKiosk(params))
+                Protocol.Action.SET_MIRROR -> reply(doSetMirror(params))
+                Protocol.Action.SET_ALIAS -> reply(doSetAlias(params))
+                Protocol.Action.LIST_APPS -> reply(doListApps())
+                Protocol.Action.WAKE_UP -> reply(doWakeUp())
+                Protocol.Action.REBOOT_DEVICE ->
+                    reply(CommandResult.unsupported("reboot requires system privilege; use ADB fallback"))
+                else -> reply(CommandResult.failed("unknown action: $action"))
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Command $commandId failed", e)
+            reply(CommandResult.failed("exception: ${e.javaClass.simpleName}: ${e.message}"))
+        }
+    }
+
+    /**
+     * LAUNCH_APP
+     *  - enableKiosk=true  → Kiosk 를 해당 앱으로 고정
+     *  - enableKiosk=false → Kiosk 해제
+     *  - 생략 + Kiosk 활성 중 → Kiosk 타깃을 새 앱으로 전환 (구 타깃으로 되돌아가는 것 방지)
+     *  - sceneIndex       → SDK 연결 시 즉시 / 미연결 시 HELLO 수신 후 LOAD_SCENE
+     *  실행 후 1.8초 뒤 실제 Resumed 여부를 확인하여 ACK (차단 시 FAILED → 서버 ADB 폴백)
+     */
+    private fun doLaunchApp(params: JSONObject, reply: (CommandResult) -> Unit) {
+        val pkg = params.stringOrNull("packageName")
+            ?: return reply(CommandResult.failed("packageName required"))
+        if (!kiosk.isInstalled(pkg)) return reply(CommandResult.failed("package not installed: $pkg"))
+
+        when (params.booleanOrNull("enableKiosk")) {
+            true -> kiosk.setKiosk(true, pkg)
+            false -> kiosk.setKiosk(false, null)
+            null -> if (kiosk.isLocked && config.kioskPackage != pkg) kiosk.setKiosk(true, pkg)
+        }
+        params.intOrNull("sceneIndex")?.let { sdkServer.requestScene(pkg, it) }
+
+        if (!kiosk.launchApp(pkg)) return reply(CommandResult.failed("no launchable activity / startActivity failed"))
+
+        verifyLaunch(pkg, System.currentTimeMillis(), reply)
+    }
+
+    /**
+     * Resumed 될 때까지 300ms 간격 확인. 마감 시점에 Horizon OS 전환 화면(voidactivity)이면
+     * 실행이 진행 중인 것이므로 SUCCESS (실기: 전환 화면 → 앱 RESUMED 까지 약 3초).
+     */
+    private fun verifyLaunch(pkg: String, startedAt: Long, reply: (CommandResult) -> Unit) {
+        worker.postDelayed({
+            kiosk.refreshForeground()
+            val elapsed = System.currentTimeMillis() - startedAt
+            when {
+                kiosk.isResumed(pkg) -> reply(CommandResult.success("launched $pkg (${elapsed}ms)"))
+                elapsed < LAUNCH_VERIFY_DEADLINE_MS -> verifyLaunch(pkg, startedAt, reply)
+                kiosk.isTransitioning() -> reply(CommandResult.success("launching $pkg (OS transition screen)"))
+                else -> reply(CommandResult.failed(
+                    "$pkg not foreground after ${elapsed}ms " +
+                        "(fg=${kiosk.currentForeground}, interactive=${powerManager.isInteractive})"
+                ))
+            }
+        }, LAUNCH_VERIFY_INTERVAL_MS)
+    }
+
+    /**
+     * STOP_APP
+     *  일반 앱은 force-stop 권한이 없으므로:
+     *   1) 대상이 Kiosk 타깃이면 Kiosk 먼저 해제 (ADB force-stop 후 자동 복귀되는 것 방지)
+     *   2) SDK 연결 앱이면 QUIT 전송 → Application.Quit()  ⇒ SUCCESS
+     *   3) 그 외 ⇒ UNSUPPORTED (서버가 ADB `am force-stop` 폴백)
+     */
+    private fun doStopApp(params: JSONObject): CommandResult {
+        val pkg = params.stringOrNull("packageName")
+            ?: config.kioskPackage?.takeIf { kiosk.isLocked }
+            ?: kiosk.currentForeground
+            ?: return CommandResult.failed("packageName required (no foreground app known)")
+
+        if (kiosk.isLocked && config.kioskPackage == pkg) kiosk.setKiosk(false, null)
+
+        return if (sdkServer.connectedPackage == pkg && sdkServer.sendQuit(pkg)) {
+            CommandResult.success("QUIT sent to $pkg via SDK")
+        } else {
+            CommandResult.unsupported("kiosk released; $pkg has no SDK link — use ADB force-stop")
+        }
+    }
+
+    /** SET_KIOSK: enableKiosk 필수. 활성화 시 packageName 생략하면 기존 타깃 → 현재 포그라운드 순 */
+    private fun doSetKiosk(params: JSONObject): CommandResult {
+        val enable = params.booleanOrNull("enableKiosk")
+            ?: return CommandResult.failed("enableKiosk (boolean) required")
+
+        if (!enable) {
+            kiosk.setKiosk(false, null)
+            return CommandResult.success("kiosk disabled")
+        }
+        val pkg = params.stringOrNull("packageName")
+            ?: config.kioskPackage
+            ?: kiosk.currentForeground?.takeIf { it != packageName }
+            ?: return CommandResult.failed("packageName required")
+        if (!kiosk.isInstalled(pkg)) return CommandResult.failed("package not installed: $pkg")
+
+        kiosk.setKiosk(true, pkg)
+        kiosk.enforceNow()
+        return CommandResult.success("kiosk locked to $pkg")
+    }
+
+    /** SET_ALIAS: 기기 별칭 변경 (SharedPreferences 영속 저장) */
+    private fun doSetAlias(params: JSONObject): CommandResult {
+        val next = params.stringOrNull("alias")?.trim()
+            ?: return CommandResult.failed("alias (non-empty string) required")
+        config.alias = next
+        return CommandResult.success("alias updated to $next")
+    }
+
+    /** LIST_APPS: 실행 가능한 앱(LAUNCHER + VR) 목록을 JSON 배열로 반환 */
+    private fun doListApps(): CommandResult {
+        val pm = packageManager
+        val seen = linkedMapOf<String, String>()
+        val categories = listOf(Intent.CATEGORY_LAUNCHER, "com.oculus.intent.category.VR")
+        for (cat in categories) {
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(cat)
+            val resolved = pm.queryIntentActivities(intent, 0)
+            for (ri in resolved) {
+                val pkg = ri.activityInfo?.packageName ?: continue
+                if (pkg == packageName || seen.containsKey(pkg)) continue
+                val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg)
+                seen[pkg] = label
+            }
+        }
+        val arr = JSONArray()
+        seen.entries
+            .sortedBy { it.value.lowercase() }
+            .forEach { (pkg, label) ->
+                arr.put(JSONObject().put("packageName", pkg).put("label", label))
+            }
+        return CommandResult.success(arr.toString())
+    }
+
+    /** SET_MIRROR: Unity SDK 화면 미러링 제어 */
+    private fun doSetMirror(params: JSONObject): CommandResult {
+        val enabled = params.booleanOrNull("enabled")
+            ?: return CommandResult.failed("enabled (boolean) required")
+        val fps = (params.intOrNull("fps") ?: 1).coerceIn(1, 60)
+        val width = (params.intOrNull("width") ?: 320).coerceIn(160, 1280)
+        val height = (params.intOrNull("height") ?: 180).coerceIn(90, 720)
+        val quality = (params.intOrNull("quality") ?: 50).coerceIn(10, 95)
+        val sentNow = sdkServer.setMirror(enabled, fps, width, height, quality)
+        return if (enabled) {
+            if (sentNow) CommandResult.success("mirror enabled (${width}x${height}@${fps}fps)")
+            else CommandResult.success("mirror armed (${width}x${height}@${fps}fps, waiting for SDK)")
+        } else {
+            CommandResult.success("mirror disabled")
+        }
+    }
+
+    /**
+     * WAKE_UP: 화면 깨우기 (best-effort).
+     * Quest 는 근접 센서가 '미착용' 이면 디스플레이를 다시 끌 수 있다 → 서버는 필요 시 ADB KEYCODE_WAKEUP 병행.
+     */
+    @Suppress("DEPRECATION")
+    private fun doWakeUp(): CommandResult {
+        val wl = powerManager.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE,
+            "QuestMdm:WakeUp",
+        )
+        wl.acquire(5_000L)
+        return CommandResult.success("wake requested (interactive=${powerManager.isInteractive})")
+    }
+
+    // ═══════════════════════════════════════════ Listeners
+
+    override fun onForegroundChanged(packageName: String?) {
+        // kiosk 는 워커 스레드에서 동작 → 그대로 즉시 송신
+        sendTelemetry()
+    }
+
+    override fun onKioskRelaunch(fromPackage: String?, targetPackage: String) {
+        Log.w(TAG, "Kiosk relaunch: $fromPackage → $targetPackage")
+    }
+
+    override fun onSdkConnectionChanged(connected: Boolean, packageName: String?) {
+        Log.i(TAG, "SDK connected=$connected package=$packageName")
+        worker.post { sendTelemetry() }
+    }
+
+    override fun onSdkFrame(width: Int, height: Int, data: String, timestamp: Long) {
+        worker.post {
+            if (wsConnected) {
+                send(Protocol.frame(config.serial, width, height, data, timestamp))
+            }
+        }
+    }
+}

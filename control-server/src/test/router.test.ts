@@ -1,0 +1,190 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { WebSocket } from 'ws';
+import type { AdbExecutor } from '../adb/AdbBackupExecutor';
+import { CommandRouter, summarizeAdbOutput } from '../core/CommandRouter';
+import { DeviceRegistry } from '../core/DeviceRegistry';
+import type { CommandAckMessage, CommandMessage, TelemetryMessage } from '../types/protocol';
+
+type AckBehavior = 'SUCCESS' | 'FAILED' | 'UNSUPPORTED' | 'SILENT';
+
+function telemetry(serial: string, alias: string, ip = '192.168.0.101', fg = ''): TelemetryMessage {
+  return {
+    type: 'TELEMETRY',
+    timestamp: 1,
+    device: { serial, ip, alias, battery: 80, isCharging: false, temperature: 35, wifiRssi: -50 },
+    appState: { foregroundPackage: fg, kioskLocked: false, sdkConnected: false },
+  };
+}
+
+function setup(behavior: AckBehavior, opts: { ip?: string; fg?: string } = {}) {
+  const registry = new DeviceRegistry();
+  const adbCalls: Array<{ ip: string; shell: string; expectDisconnect?: boolean }> = [];
+  const sent: CommandMessage[] = [];
+  let adbFail = false;
+
+  const adb: AdbExecutor = {
+    async run(target, shell, runOpts) {
+      adbCalls.push({ ip: target.ip, shell, expectDisconnect: runOpts?.expectDisconnect });
+      if (adbFail) throw new Error('connect refused');
+      return '';
+    },
+  };
+  const router = new CommandRouter(registry, adb, { ackTimeoutMs: 60 });
+
+  const socket = {
+    readyState: 1,
+    close() {},
+    send(text: string) {
+      const cmd = JSON.parse(text) as CommandMessage;
+      sent.push(cmd);
+      if (behavior === 'SILENT') return;
+      const ack: CommandAckMessage = {
+        type: 'COMMAND_ACK',
+        commandId: cmd.commandId,
+        serial: 'S1',
+        action: cmd.action,
+        status: behavior,
+        message: `fake ${behavior}`,
+        timestamp: 1,
+      };
+      setTimeout(() => router.handleAck(ack), 5);
+    },
+  } as unknown as WebSocket;
+
+  registry.upsertTelemetry(telemetry('S1', 'Quest-01', opts.ip, opts.fg), socket);
+  return { registry, router, adbCalls, sent, failAdb: () => (adbFail = true) };
+}
+
+test('Agent SUCCESS → ADB 미사용', async () => {
+  const t = setup('SUCCESS');
+  const [r] = await t.router.dispatch({
+    target: 'ALL',
+    action: 'LAUNCH_APP',
+    params: { packageName: 'com.x.y' },
+  });
+  assert.equal(r.route, 'AGENT');
+  assert.equal(r.success, true);
+  assert.equal(t.adbCalls.length, 0);
+});
+
+test('Agent 무응답(3초 타임아웃) → ADB 폴백', async () => {
+  const t = setup('SILENT');
+  const [r] = await t.router.dispatch({
+    target: 'S1',
+    action: 'LAUNCH_APP',
+    params: { packageName: 'com.x.y' },
+  });
+  assert.equal(r.agentOutcome, 'TIMEOUT');
+  assert.equal(r.route, 'ADB');
+  assert.equal(r.success, true);
+  assert.deepEqual(t.adbCalls, [
+    {
+      ip: '192.168.0.101',
+      shell: 'monkey -p com.x.y -c android.intent.category.LAUNCHER 1',
+      expectDisconnect: false, // 일반 명령은 연결 끊김을 성공으로 보지 않는다
+    },
+  ]);
+});
+
+test('STOP_APP: Agent UNSUPPORTED → am force-stop 폴백', async () => {
+  const t = setup('UNSUPPORTED');
+  const [r] = await t.router.dispatch({ target: 'S1', action: 'STOP_APP', params: { packageName: 'com.x.y' } });
+  assert.equal(r.agentOutcome, 'UNSUPPORTED');
+  assert.equal(r.route, 'ADB');
+  assert.equal(t.adbCalls[0].shell, 'am force-stop com.x.y');
+});
+
+test('STOP_APP 패키지 생략: 포그라운드 앱으로 보완, 시스템 패키지는 거부', async () => {
+  const a = setup('UNSUPPORTED', { fg: 'com.game.vr' });
+  await a.router.dispatch({ target: 'S1', action: 'STOP_APP' });
+  assert.equal(a.adbCalls[0].shell, 'am force-stop com.game.vr');
+
+  const b = setup('UNSUPPORTED', { fg: 'com.oculus.vrshell' });
+  const [r] = await b.router.dispatch({ target: 'S1', action: 'STOP_APP' });
+  assert.equal(b.adbCalls.length, 0);
+  assert.equal(r.success, false);
+});
+
+test('SET_KIOSK 무응답 → ADB 대체 불가, 실패 반환', async () => {
+  const t = setup('SILENT');
+  const [r] = await t.router.dispatch({ target: 'S1', action: 'SET_KIOSK', params: { enableKiosk: true } });
+  assert.equal(r.success, false);
+  assert.equal(r.route, 'NONE');
+  assert.equal(t.adbCalls.length, 0);
+});
+
+test('REBOOT_DEVICE: Agent 를 거치지 않고 ADB 직행', async () => {
+  const t = setup('SUCCESS');
+  const [r] = await t.router.dispatch({ target: 'S1', action: 'REBOOT_DEVICE' });
+  assert.equal(t.sent.length, 0);
+  assert.equal(r.route, 'ADB');
+  assert.equal(t.adbCalls[0].shell, 'reboot');
+  // 재부팅은 연결 끊김을 성공으로 처리하도록 executor 에 알린다
+  assert.equal(t.adbCalls[0].expectDisconnect, true);
+});
+
+test('Agent 오프라인(소켓 없음) → 마지막 IP 로 ADB 폴백', async () => {
+  const t = setup('SUCCESS');
+  t.registry.detachSocket(t.registry.getSocket('S1')!);
+  const [r] = await t.router.dispatch({ target: 'S1', action: 'WAKE_UP' });
+  assert.equal(r.agentOutcome, 'OFFLINE');
+  assert.equal(r.route, 'ADB');
+  assert.equal(t.adbCalls[0].shell, 'input keyevent KEYCODE_WAKEUP');
+});
+
+test('IP 미확보(0.0.0.0) → ADB 시도하지 않고 사유 반환', async () => {
+  const t = setup('SILENT', { ip: '0.0.0.0' });
+  const [r] = await t.router.dispatch({ target: 'S1', action: 'WAKE_UP' });
+  assert.equal(r.success, false);
+  assert.match(r.message, /no valid IP/);
+  assert.equal(t.adbCalls.length, 0);
+});
+
+test('ADB 실패 시 Agent/ADB 사유를 함께 보고', async () => {
+  const t = setup('SILENT');
+  t.failAdb();
+  const [r] = await t.router.dispatch({ target: 'S1', action: 'WAKE_UP' });
+  assert.equal(r.success, false);
+  assert.equal(r.route, 'ADB');
+  assert.match(r.message, /connect refused/);
+});
+
+test('늦게 도착한 ACK 는 무시 (타임아웃 후)', async () => {
+  const t = setup('SILENT');
+  const p = t.router.dispatch({ target: 'S1', action: 'WAKE_UP' });
+  const cmdId = await new Promise<string>((res) => {
+    const i = setInterval(() => {
+      if (t.sent[0]) {
+        clearInterval(i);
+        res(t.sent[0].commandId);
+      }
+    }, 5);
+  });
+  await p;
+  assert.doesNotThrow(() =>
+    t.router.handleAck({
+      type: 'COMMAND_ACK', commandId: cmdId, serial: 'S1', action: 'WAKE_UP',
+      status: 'SUCCESS', message: 'late', timestamp: 1,
+    }),
+  );
+});
+
+test('ADB 출력 요약: monkey 잡음 제거 + 실행 대상 없음은 실패', () => {
+  const noisy = 'bash arg: -p\n  bash arg: com.oculus.browser\nargs: [-p, com.oculus.browser]\n arg: "-p"\nEvents injected: 1\n## Network stats: elapsed time=12ms';
+  assert.deepEqual(summarizeAdbOutput('LAUNCH_APP', 'com.oculus.browser', noisy), {
+    ok: true,
+    text: 'launched com.oculus.browser (monkey)',
+  });
+  const none = '** No activities found to run, monkey aborted.';
+  assert.deepEqual(summarizeAdbOutput('LAUNCH_APP', 'com.x.y', none), {
+    ok: false,
+    text: 'no launchable activity for com.x.y',
+  });
+  // 그 외 액션: 잡음 줄 건너뛰고 첫 의미 있는 줄만, 빈 출력은 빈 문자열
+  assert.deepEqual(summarizeAdbOutput('STOP_APP', 'com.x.y', 'bash arg: x\nSome real line\nmore'), {
+    ok: true,
+    text: 'Some real line',
+  });
+  assert.deepEqual(summarizeAdbOutput('WAKE_UP', undefined, ''), { ok: true, text: '' });
+});
