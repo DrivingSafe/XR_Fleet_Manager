@@ -26,6 +26,7 @@ class AgentConfig(context: Context) {
         private const val KEY_KIOSK_ENABLED = "kioskEnabled"
         private const val KEY_KIOSK_PACKAGE = "kioskPackage"
         private const val KEY_KIOSK_EXEMPT = "kioskExempt"
+        private const val KEY_DEVICE_TYPE = "deviceType"
 
         const val DEFAULT_SERVER_URL = "ws://192.168.0.10:8080"
 
@@ -66,6 +67,13 @@ class AgentConfig(context: Context) {
         get() = prefs.getString(KEY_KIOSK_PACKAGE, null)
         set(value) {
             prefs.edit().putString(KEY_KIOSK_PACKAGE, value).apply()
+        }
+
+    /** 프로비저닝으로 명시 지정된 기기 종류 (예: QUEST, XREAL_AURA) */
+    var deviceType: String?
+        get() = prefs.getString(KEY_DEVICE_TYPE, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            prefs.edit().putString(KEY_DEVICE_TYPE, value?.trim()).apply()
         }
 
     val kioskExemptPackages: Set<String>

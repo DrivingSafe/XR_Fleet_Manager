@@ -27,6 +27,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.questmdm.agent.R
+import com.questmdm.agent.capture.ScreenCapture
 import com.questmdm.agent.config.AgentConfig
 import com.questmdm.agent.ipc.LocalSdkServer
 import com.questmdm.agent.protocol.Protocol
@@ -55,7 +56,11 @@ import kotlin.random.Random
  *
  * 스레드 모델: 웹소켓/명령/Kiosk/Telemetry 는 전부 단일 워커 스레드(HandlerThread)에서 직렬 처리.
  */
-class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkServer.Listener {
+class AgentForegroundService :
+    Service(),
+    SoftKioskManager.Listener,
+    LocalSdkServer.Listener,
+    ScreenCapture.Listener {
 
     companion object {
         private const val TAG = "QMdmAgent"
@@ -91,6 +96,7 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
     private lateinit var worker: Handler
     private lateinit var kiosk: SoftKioskManager
     private lateinit var sdkServer: LocalSdkServer
+    private lateinit var screenCapture: ScreenCapture
 
     private lateinit var connectivity: ConnectivityManager
     private lateinit var wifiManager: WifiManager
@@ -115,6 +121,13 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
     private var connectionGeneration = 0
     private var reconnectAttempt = 0
     private var reconnectScheduled = false
+    private var mirrorGen = 0
+    private var mirrorDesired = false
+    private var mirrorFps = 10
+    private var mirrorWidth = 640
+    private var mirrorHeight = 360
+    private var mirrorQuality = 50
+    private var pendingMirrorReply: ((CommandResult) -> Unit)? = null
 
     @Volatile private var wsConnected = false
 
@@ -149,6 +162,9 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
 
         kiosk = SoftKioskManager(this, worker, config, this)
         sdkServer = LocalSdkServer(Protocol.LOCAL_SDK_PORT, this)
+        screenCapture = ScreenCapture(this, this) {
+            wsConnected && (webSocket?.queueSize() ?: Long.MAX_VALUE) < 1_048_576L
+        }
 
         sdkServer.start()
         worker.post { kiosk.start() }
@@ -174,6 +190,7 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
     override fun onDestroy() {
         Log.w(TAG, "Agent service destroyed")
         worker.removeCallbacksAndMessages(null)
+        screenCapture.release()
         kiosk.stop()
         sdkServer.stop()
         networkCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
@@ -300,6 +317,11 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
         Log.w(TAG, "WebSocket down: $reason")
         wsConnected = false
         webSocket = null
+        mirrorGen++
+        mirrorDesired = false
+        pendingMirrorReply = null
+        screenCapture.stop()
+        sdkServer.setMirror(false, mirrorFps, mirrorWidth, mirrorHeight, mirrorQuality)
         scheduleReconnect()
     }
 
@@ -392,6 +414,9 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
             wifiLinkMbps = wifiLinkMbps,
             wifiFreqMhz = wifiFreqMhz,
             volumePct = volumePct,
+            manufacturer = Build.MANUFACTURER ?: "",
+            model = Build.MODEL ?: "",
+            deviceType = config.deviceType,
             foregroundPackage = kiosk.currentForeground ?: "",
             kioskLocked = kiosk.isLocked,
             sdkConnected = sdkServer.isConnected,
@@ -461,7 +486,7 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
                 Protocol.Action.LAUNCH_APP -> doLaunchApp(params, reply)
                 Protocol.Action.STOP_APP -> reply(doStopApp(params))
                 Protocol.Action.SET_KIOSK -> reply(doSetKiosk(params))
-                Protocol.Action.SET_MIRROR -> reply(doSetMirror(params))
+                Protocol.Action.SET_MIRROR -> doSetMirror(params, reply)
                 Protocol.Action.SET_ALIAS -> reply(doSetAlias(params))
                 Protocol.Action.LIST_APPS -> reply(doListApps())
                 Protocol.Action.CLEAR_MEMORY -> reply(doClearMemory())
@@ -621,21 +646,54 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
         return CommandResult.success("메모리 정리 완료 (RAM ${beforePct}% → ${afterPct}%, 대상 ${killed}개)")
     }
 
-    /** SET_MIRROR: Unity SDK 화면 미러링 제어 */
-    private fun doSetMirror(params: JSONObject): CommandResult {
+    /**
+     * SET_MIRROR:
+     *  - 기본은 MediaProjection 기반 기기 전체 화면 캡처(10fps 640x360).
+     *  - 2.4초 안에 캡처 시작이 안 되면 Unity SDK 미러링으로 폴백하고, 둘 다 불가 시 FAILED(→ 서버 ADB 폴백).
+     *  - 실패 시에도 6초 뒤 1회 캡처 재시도 (mirrorGen 으로 구 세대 타이머 무효화).
+     */
+    private fun doSetMirror(params: JSONObject, reply: (CommandResult) -> Unit) {
         val enabled = params.booleanOrNull("enabled")
-            ?: return CommandResult.failed("enabled (boolean) required")
-        val fps = (params.intOrNull("fps") ?: 1).coerceIn(1, 60)
-        val width = (params.intOrNull("width") ?: 320).coerceIn(160, 1280)
-        val height = (params.intOrNull("height") ?: 180).coerceIn(90, 720)
+            ?: return reply(CommandResult.failed("enabled (boolean) required"))
+        val fps = (params.intOrNull("fps") ?: 10).coerceIn(1, 30)
+        val width = (params.intOrNull("width") ?: 640).coerceIn(160, 1920)
+        val height = (params.intOrNull("height") ?: 360).coerceIn(90, 1080)
         val quality = (params.intOrNull("quality") ?: 50).coerceIn(10, 95)
-        val sentNow = sdkServer.setMirror(enabled, fps, width, height, quality)
-        return if (enabled) {
-            if (sentNow) CommandResult.success("mirror enabled (${width}x${height}@${fps}fps)")
-            else CommandResult.success("mirror armed (${width}x${height}@${fps}fps, waiting for SDK)")
-        } else {
-            CommandResult.success("mirror disabled")
+
+        val gen = ++mirrorGen
+        pendingMirrorReply = null
+
+        if (!enabled) {
+            mirrorDesired = false
+            screenCapture.stop()
+            sdkServer.setMirror(false, fps, width, height, quality)
+            return reply(CommandResult.success("mirror disabled"))
         }
+
+        mirrorDesired = true
+        mirrorFps = fps
+        mirrorWidth = width
+        mirrorHeight = height
+        mirrorQuality = quality
+        pendingMirrorReply = reply
+
+        screenCapture.start(fps, width, height, quality)
+
+        worker.postDelayed({
+            if (gen != mirrorGen) return@postDelayed
+            val pending = pendingMirrorReply ?: return@postDelayed
+            pendingMirrorReply = null
+            if (sdkServer.setMirror(true, fps, width, height, quality)) {
+                pending(CommandResult.success("mirror enabled via SDK fallback (${width}x${height}@${fps}fps)"))
+            } else {
+                pending(CommandResult.failed("screen capture unavailable; fallback required"))
+                worker.postDelayed({
+                    if (gen == mirrorGen && mirrorDesired && wsConnected) {
+                        screenCapture.start(mirrorFps, mirrorWidth, mirrorHeight, mirrorQuality)
+                    }
+                }, 6_000L)
+            }
+        }, 2_400L)
     }
 
     /**
@@ -672,8 +730,36 @@ class AgentForegroundService : Service(), SoftKioskManager.Listener, LocalSdkSer
 
     override fun onSdkFrame(width: Int, height: Int, data: String, timestamp: Long) {
         worker.post {
-            if (wsConnected) {
+            if (wsConnected && (webSocket?.queueSize() ?: Long.MAX_VALUE) < 1_048_576L) {
                 send(Protocol.frame(config.serial, width, height, data, timestamp))
+            }
+        }
+    }
+
+    override fun onCaptureStarted(width: Int, height: Int, fps: Int) {
+        worker.post {
+            val pending = pendingMirrorReply
+            pendingMirrorReply = null
+            pending?.invoke(CommandResult.success("screen capture enabled (${width}x${height}@${fps}fps)"))
+        }
+    }
+
+    override fun onCaptureFailed(reason: String) {
+        worker.post {
+            val pending = pendingMirrorReply ?: return@post
+            pendingMirrorReply = null
+            if (mirrorDesired && sdkServer.setMirror(true, mirrorFps, mirrorWidth, mirrorHeight, mirrorQuality)) {
+                pending(CommandResult.success("mirror enabled via SDK fallback ($reason)"))
+            } else {
+                pending(CommandResult.failed("screen capture failed: $reason"))
+            }
+        }
+    }
+
+    override fun onFrame(width: Int, height: Int, base64Jpeg: String, timestamp: Long) {
+        worker.post {
+            if (wsConnected && mirrorDesired && (webSocket?.queueSize() ?: Long.MAX_VALUE) < 1_048_576L) {
+                send(Protocol.frame(config.serial, width, height, base64Jpeg, timestamp))
             }
         }
     }

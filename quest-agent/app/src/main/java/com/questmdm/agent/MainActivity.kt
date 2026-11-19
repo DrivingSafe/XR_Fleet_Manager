@@ -40,6 +40,10 @@ class MainActivity : Activity() {
             config.provisionedSerial = it
             Log.i(TAG, "serial = $it")
         }
+        intent?.getStringExtra("deviceType")?.takeIf { it.isNotBlank() }?.let {
+            config.deviceType = it
+            Log.i(TAG, "deviceType = $it")
+        }
         if (intent?.getBooleanExtra("kioskOff", false) == true) {
             config.kioskEnabled = false
             Log.w(TAG, "Kiosk disabled via MainActivity extra")

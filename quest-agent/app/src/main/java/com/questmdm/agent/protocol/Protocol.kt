@@ -65,34 +65,43 @@ object Protocol {
         wifiLinkMbps: Int,
         wifiFreqMhz: Int,
         volumePct: Int,
+        manufacturer: String,
+        model: String,
+        deviceType: String?,
         foregroundPackage: String,
         kioskLocked: Boolean,
         sdkConnected: Boolean,
-    ): JSONObject = JSONObject()
-        .put("type", TYPE_TELEMETRY)
-        .put("timestamp", nowEpochSeconds())
-        .put(
-            "device", JSONObject()
-                .put("serial", serial)
-                .put("ip", ip)
-                .put("alias", alias)
-                .put("battery", battery)
-                .put("isCharging", isCharging)
-                .put("temperature", temperature)
-                .put("wifiRssi", wifiRssi)
-                .put("screenOn", screenOn)
-                .put("ramUsedPct", ramUsedPct)
-                .put("storageFreeGb", storageFreeGb)
-                .put("wifiLinkMbps", wifiLinkMbps)
-                .put("wifiFreqMhz", wifiFreqMhz)
-                .put("volumePct", volumePct)
-        )
-        .put(
-            "appState", JSONObject()
-                .put("foregroundPackage", foregroundPackage)
-                .put("kioskLocked", kioskLocked)
-                .put("sdkConnected", sdkConnected)
-        )
+    ): JSONObject {
+        val deviceObj = JSONObject()
+            .put("serial", serial)
+            .put("ip", ip)
+            .put("alias", alias)
+            .put("battery", battery)
+            .put("isCharging", isCharging)
+            .put("temperature", temperature)
+            .put("wifiRssi", wifiRssi)
+            .put("screenOn", screenOn)
+            .put("ramUsedPct", ramUsedPct)
+            .put("storageFreeGb", storageFreeGb)
+            .put("wifiLinkMbps", wifiLinkMbps)
+            .put("wifiFreqMhz", wifiFreqMhz)
+            .put("volumePct", volumePct)
+            .put("manufacturer", manufacturer)
+            .put("model", model)
+        if (!deviceType.isNullOrBlank()) {
+            deviceObj.put("deviceType", deviceType)
+        }
+        return JSONObject()
+            .put("type", TYPE_TELEMETRY)
+            .put("timestamp", nowEpochSeconds())
+            .put("device", deviceObj)
+            .put(
+                "appState", JSONObject()
+                    .put("foregroundPackage", foregroundPackage)
+                    .put("kioskLocked", kioskLocked)
+                    .put("sdkConnected", sdkConnected)
+            )
+    }
 
     fun commandAck(
         commandId: String,
