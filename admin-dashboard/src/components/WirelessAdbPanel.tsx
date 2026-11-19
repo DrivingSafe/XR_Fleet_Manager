@@ -1,59 +1,26 @@
-import { useCallback, useEffect, useState } from 'react';
-
-interface AdbUsbDevice {
-  serial: string;
-  state: string;
-  model: string;
-}
-
-interface AdbWirelessDevice {
-  target: string;
-  ip: string;
-  state: string;
-  model: string;
-  previewRunning: boolean;
-}
-
-interface WirelessAdbStatus {
-  tools: { adb: boolean; scrcpy: boolean; ffmpeg: boolean };
-  usbDevices: AdbUsbDevice[];
-  wirelessDevices: AdbWirelessDevice[];
-}
+import { useEffect, useState } from 'react';
+import type { AdbWirelessDevice, WirelessAdbStatus } from '../hooks/useAdbStatus';
 
 interface Props {
   apiUrl: string;
   connected: boolean;
+  status: WirelessAdbStatus | null;
+  onRefresh: () => Promise<void>;
 }
 
-export default function WirelessAdbPanel({ apiUrl, connected }: Props) {
-  const [open, setOpen] = useState(true);
-  const [status, setStatus] = useState<WirelessAdbStatus | null>(null);
+export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh }: Props) {
+  const [open, setOpen] = useState(false);
   const [selectedUsb, setSelectedUsb] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const refresh = useCallback(async () => {
-    if (!connected) return;
-    try {
-      const res = await fetch(`${apiUrl}/api/adb/status`);
-      if (!res.ok) return;
-      const data = (await res.json()) as WirelessAdbStatus;
-      setStatus(data);
-      setSelectedUsb((prev) => {
-        if (prev && data.usbDevices.some((d) => d.serial === prev)) return prev;
-        return data.usbDevices[0]?.serial ?? '';
-      });
-    } catch {
-      /* ignore */
-    }
-  }, [apiUrl, connected]);
-
   useEffect(() => {
-    if (!open || !connected) return;
-    void refresh();
-    const t = window.setInterval(() => void refresh(), 3000);
-    return () => window.clearInterval(t);
-  }, [open, connected, refresh]);
+    const list = status?.usbDevices ?? [];
+    setSelectedUsb((prev) => {
+      if (prev && list.some((d) => d.serial === prev)) return prev;
+      return list[0]?.serial ?? '';
+    });
+  }, [status]);
 
   const connectUsb = async () => {
     setBusy(true);
@@ -66,7 +33,7 @@ export default function WirelessAdbPanel({ apiUrl, connected }: Props) {
       });
       const data = (await res.json()) as { ok: boolean; message: string };
       setMsg({ ok: data.ok, text: data.message });
-      await refresh();
+      await onRefresh();
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -86,7 +53,7 @@ export default function WirelessAdbPanel({ apiUrl, connected }: Props) {
       });
       const data = (await res.json()) as { ok: boolean; message: string };
       setMsg({ ok: data.ok, text: data.message });
-      await refresh();
+      await onRefresh();
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -102,7 +69,7 @@ export default function WirelessAdbPanel({ apiUrl, connected }: Props) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ target }),
       });
-      await refresh();
+      await onRefresh();
     } finally {
       setBusy(false);
     }
@@ -146,7 +113,6 @@ export default function WirelessAdbPanel({ apiUrl, connected }: Props) {
 
       {open && (
         <div className="mt-3 flex flex-col gap-3 border-t border-slate-800 pt-3">
-          {/* USB 탐지 장치 선택 + 원클릭 무선 연결 */}
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={selectedUsb}
@@ -155,7 +121,7 @@ export default function WirelessAdbPanel({ apiUrl, connected }: Props) {
               className="min-w-[16rem] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400 disabled:opacity-50"
             >
               {(status?.usbDevices.length ?? 0) === 0 ? (
-                <option value="">USB로 연결된 Quest 없음 (케이블을 꽂아주세요)</option>
+                <option value="">USB로 연결된 기기 없음 (케이블을 꽂아주세요)</option>
               ) : (
                 status?.usbDevices.map((d) => (
                   <option key={d.serial} value={d.serial}>
@@ -169,14 +135,13 @@ export default function WirelessAdbPanel({ apiUrl, connected }: Props) {
               disabled={!connected || busy || (status?.usbDevices.length ?? 0) === 0}
               onClick={() => void connectUsb()}
               className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-40"
-              title="선택한 USB Quest를 tcpip 5555 모드로 전환하고 wlan0 IP로 무선 연결합니다."
             >
               {busy ? '연결 진행 중…' : '🔗 연결 (무선 ADB 전환)'}
             </button>
             <button
               type="button"
               disabled={!connected}
-              onClick={() => void refresh()}
+              onClick={() => void onRefresh()}
               className="rounded-lg bg-slate-800 px-3 py-2 text-xs text-slate-300 ring-1 ring-slate-700 hover:bg-slate-700 disabled:opacity-40"
             >
               새로고침
@@ -195,14 +160,11 @@ export default function WirelessAdbPanel({ apiUrl, connected }: Props) {
             </div>
           )}
 
-          {/* 무선 ADB 연결된 장치별 scrcpy 미리보기 관리 */}
           {status && status.wirelessDevices.length > 0 && (
             <div className="divide-y divide-slate-800 rounded-lg bg-slate-950/70 ring-1 ring-slate-800">
               {status.wirelessDevices.map((d) => (
                 <div key={d.target} className="flex flex-wrap items-center gap-3 px-3 py-2 text-xs">
-                  <span
-                    className={`h-2 w-2 rounded-full ${d.state === 'device' ? 'bg-emerald-400' : 'bg-amber-400'}`}
-                  />
+                  <span className={`h-2 w-2 rounded-full ${d.state === 'device' ? 'bg-emerald-400' : 'bg-amber-400'}`} />
                   <span className="font-semibold text-slate-100">{d.model}</span>
                   <span className="font-mono text-slate-400">{d.target}</span>
                   <span

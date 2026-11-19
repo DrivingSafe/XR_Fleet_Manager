@@ -1,11 +1,45 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CommandRequest } from '@protocol';
+import type { CommandRequest, DeviceSnapshot } from '@protocol';
 import BulkControlBar from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
+import DeviceTile from './components/DeviceTile';
+import GroupSection from './components/GroupSection';
+import KpiBar from './components/KpiBar';
 import MirrorModal from './components/MirrorModal';
 import ResultsPanel from './components/ResultsPanel';
 import WirelessAdbPanel from './components/WirelessAdbPanel';
+import { useAdbStatus } from './hooks/useAdbStatus';
 import { API_URL, useQuestSocket, type InstalledApp, type ProvisionResult } from './hooks/useQuestSocket';
+import { groupDevices, type ProfileInfo } from './lib/groups';
+import { isWarnDevice, linkState, warnReasons } from './lib/status';
+
+type FilterMode = 'all' | 'online' | 'offline' | 'warn';
+type SortMode = 'name' | 'attention' | 'battery';
+type ViewMode = 'screen' | 'detail';
+
+const GRID_MIRROR = { enabled: true, fps: 10, width: 480, height: 270, quality: 45 } as const;
+const INSPECT_MIRROR = { enabled: true, fps: 30, width: 1280, height: 720, quality: 55 } as const;
+
+const VIEW_KEY = 'questmdm.viewMode';
+const SORT_KEY = 'questmdm.sortMode';
+
+function readStorage<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw && (allowed as readonly string[]).includes(raw)) return raw as T;
+  } catch {
+    /* ignore */
+  }
+  return fallback;
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    /* ignore */
+  }
+}
 
 function useNow(intervalMs = 1000): number {
   const [now, setNow] = useState(() => Date.now());
@@ -16,19 +50,14 @@ function useNow(intervalMs = 1000): number {
   return now;
 }
 
-function Stat({ label, value, tone = 'text-slate-100' }: { label: string; value: number; tone?: string }) {
-  return (
-    <div className="rounded-lg bg-slate-900/70 px-4 py-2 ring-1 ring-slate-700/60">
-      <div className="text-[11px] text-slate-400">{label}</div>
-      <div className={`text-xl font-semibold tabular-nums ${tone}`}>{value}</div>
-    </div>
-  );
+function compareAlias(a: DeviceSnapshot, b: DeviceSnapshot): number {
+  return (a.alias || a.serial).localeCompare(b.alias || b.serial, undefined, { numeric: true });
 }
 
 export default function App() {
   const {
     devices,
-    frames,
+    frameStore,
     connected,
     busy,
     lastRun,
@@ -40,7 +69,9 @@ export default function App() {
     clearFrames,
     dismissResult,
   } = useQuestSocket();
+  const { status: adbStatus, byIp: adbByIp, refresh: refreshAdb } = useAdbStatus(API_URL, connected);
   const now = useNow();
+
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [gridMirror, setGridMirror] = useState(false);
   const [inspectSerial, setInspectSerial] = useState<string | null>(null);
@@ -49,9 +80,25 @@ export default function App() {
   const [provisioning, setProvisioning] = useState(false);
   const [provisionRes, setProvisionRes] = useState<ProvisionResult | null>(null);
   const [apps, setApps] = useState<InstalledApp[]>([]);
-  const [filter, setFilter] = useState<'all' | 'online' | 'warn'>('all');
+  const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
+  const [filter, setFilter] = useState<FilterMode>('all');
+  const [sortMode, setSortMode] = useState<SortMode>(() =>
+    readStorage<SortMode>(SORT_KEY, ['name', 'attention', 'battery'], 'name'),
+  );
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    readStorage<ViewMode>(VIEW_KEY, ['screen', 'detail'], 'screen'),
+  );
   const [showDetails, setShowDetails] = useState(false);
   const autoFetchedApps = useRef(false);
+  const fetchedProfiles = useRef(false);
+
+  useEffect(() => {
+    writeStorage(VIEW_KEY, viewMode);
+  }, [viewMode]);
+
+  useEffect(() => {
+    writeStorage(SORT_KEY, sortMode);
+  }, [sortMode]);
 
   // 목록에서 사라진 기기가 선택에 남지 않도록 정리
   useEffect(() => {
@@ -62,6 +109,20 @@ export default function App() {
     });
   }, [devices]);
 
+  // 프로파일 목록 1회 로드 (미지원/미검증 배지 및 그룹명 표시에 사용)
+  useEffect(() => {
+    if (!connected || fetchedProfiles.current) return;
+    fetchedProfiles.current = true;
+    void fetch(`${API_URL}/api/device-profiles`)
+      .then((res) => (res.ok ? (res.json() as Promise<ProfileInfo[]>) : []))
+      .then((list) => {
+        if (Array.isArray(list) && list.length > 0) setProfiles(list);
+      })
+      .catch(() => {
+        fetchedProfiles.current = false;
+      });
+  }, [connected]);
+
   const toggle = useCallback((serial: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -70,16 +131,39 @@ export default function App() {
     });
   }, []);
 
+  const toggleGroup = useCallback((serials: string[]) => {
+    if (serials.length === 0) return;
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const allSelected = serials.every((s) => next.has(s));
+      for (const s of serials) {
+        if (allSelected) next.delete(s);
+        else next.add(s);
+      }
+      return next;
+    });
+  }, []);
+
   const stats = useMemo(() => {
     const online = devices.filter((d) => d.status === 'ONLINE');
+    const adbConnected = devices.filter((d) => {
+      const adb = d.ip ? adbByIp.get(d.ip) : undefined;
+      return adb?.state === 'device';
+    }).length;
+    const mirroring = devices.filter((d) => {
+      const adb = d.ip ? adbByIp.get(d.ip) : undefined;
+      return Boolean(frameStore.get(d.serial) || adb?.previewRunning);
+    }).length;
     return {
       total: devices.length,
       online: online.length,
       offline: devices.length - online.length,
+      adbConnected,
+      mirroring,
       kiosk: devices.filter((d) => d.kioskLocked).length,
-      warn: online.filter((d) => d.temperature >= 45 || (d.battery >= 0 && d.battery < 20 && !d.isCharging)).length,
+      warn: devices.filter(isWarnDevice).length,
     };
-  }, [devices]);
+  }, [devices, adbByIp]);
 
   const targetCount = selected.size > 0 ? selected.size : devices.length;
   const targetLabel = selected.size > 0 ? '선택 기기' : '전체 기기';
@@ -93,9 +177,7 @@ export default function App() {
     if (!next) clearFrames();
     send({
       action: 'SET_MIRROR',
-      params: next
-        ? { enabled: true, fps: 15, width: 160, height: 90, quality: 30 }
-        : { enabled: false },
+      params: next ? { ...GRID_MIRROR } : { enabled: false },
     });
   };
 
@@ -105,7 +187,7 @@ export default function App() {
     void sendCommand({
       target: serial,
       action: 'SET_MIRROR',
-      params: { enabled: true, fps: 60, width: 240, height: 135, quality: 30 },
+      params: { ...INSPECT_MIRROR },
     });
   };
 
@@ -117,9 +199,7 @@ export default function App() {
     void sendCommand({
       target: serial,
       action: 'SET_MIRROR',
-      params: gridMirror
-        ? { enabled: true, fps: 15, width: 160, height: 90, quality: 30 }
-        : { enabled: false },
+      params: gridMirror ? { ...GRID_MIRROR } : { enabled: false },
     });
   };
 
@@ -146,24 +226,52 @@ export default function App() {
     });
   }, [connected, devices, fetchInstalledApps]);
 
-  const isWarnDevice = (d: (typeof devices)[number]) =>
-    d.status === 'ONLINE' &&
-    (d.temperature >= 45 ||
-      (d.battery >= 0 && d.battery < 20 && !d.isCharging) ||
-      (d.ramUsedPct ?? 0) >= 85 ||
-      (d.storageFreeGb !== undefined && d.storageFreeGb >= 0 && d.storageFreeGb < 5));
+  // 5초 버킷으로 정렬 순서를 안정화해 초당 1회 리렌더 시 카드 순서가 흔들리지 않게 한다
+  const sortBucket = Math.floor(now / 5000);
 
   const visibleDevices = useMemo(() => {
-    if (filter === 'online') return devices.filter((d) => d.status === 'ONLINE');
-    if (filter === 'warn') return devices.filter(isWarnDevice);
-    return devices;
-  }, [devices, filter]);
+    const filtered = devices.filter((d) => {
+      if (filter === 'online') return d.status === 'ONLINE';
+      if (filter === 'offline') return d.status === 'OFFLINE';
+      if (filter === 'warn') return isWarnDevice(d);
+      return true;
+    });
+
+    if (sortMode === 'name') return filtered;
+
+    const bucketNow = sortBucket * 5000;
+    const copy = [...filtered];
+    if (sortMode === 'attention') {
+      copy.sort((a, b) => {
+        const rank = (d: DeviceSnapshot): number => {
+          const link = linkState(d, bucketNow);
+          if (link.kind === 'offline') return 0;
+          if (warnReasons(d).length > 0) return 1;
+          if (link.kind === 'recovering') return 2;
+          return 3;
+        };
+        const diff = rank(a) - rank(b);
+        if (diff !== 0) return diff;
+        return compareAlias(a, b);
+      });
+    } else if (sortMode === 'battery') {
+      copy.sort((a, b) => {
+        const ba = a.battery >= 0 ? a.battery : 999;
+        const bb = b.battery >= 0 ? b.battery : 999;
+        if (ba !== bb) return ba - bb;
+        return compareAlias(a, b);
+      });
+    }
+    return copy;
+  }, [devices, filter, sortMode, sortBucket]);
+
+  const groups = useMemo(() => groupDevices(visibleDevices, profiles), [visibleDevices, profiles]);
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-[1500px] flex-col gap-4 px-4 py-5 sm:px-6">
+    <div className="mx-auto flex min-h-screen max-w-[1600px] flex-col gap-4 px-4 py-5 sm:px-6">
       <header className="flex flex-wrap items-center gap-4">
         <div>
-          <h1 className="text-lg font-semibold text-slate-50">Quest 원격 관제</h1>
+          <h1 className="text-lg font-semibold text-slate-50">XR Fleet 원격 관제</h1>
           <div className="flex items-center gap-2 text-xs text-slate-400">
             <span className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-400' : 'animate-pulse bg-rose-500'}`} />
             <span>{connected ? '관제 서버 연결됨' : '서버 연결 끊김 — 재연결 중…'}</span>
@@ -176,13 +284,13 @@ export default function App() {
             </button>
           </div>
         </div>
-        <div className="ml-auto flex flex-wrap gap-2">
-          <Stat label="전체" value={stats.total} />
-          <Stat label="온라인" value={stats.online} tone="text-emerald-300" />
-          <Stat label="오프라인" value={stats.offline} tone={stats.offline ? 'text-rose-400' : 'text-slate-500'} />
-          <Stat label="앱 고정" value={stats.kiosk} tone="text-amber-300" />
-          <Stat label="주의" value={stats.warn} tone={stats.warn ? 'text-rose-400' : 'text-slate-500'} />
-        </div>
+        <KpiBar
+          total={stats.total}
+          online={stats.online}
+          adbConnected={stats.adbConnected}
+          mirroring={stats.mirroring}
+          kiosk={stats.kiosk}
+        />
       </header>
 
       <BulkControlBar
@@ -199,44 +307,89 @@ export default function App() {
 
       <ResultsPanel run={lastRun} error={error} onDismiss={dismissResult} />
 
-      <WirelessAdbPanel apiUrl={API_URL} connected={connected} />
+      <WirelessAdbPanel apiUrl={API_URL} connected={connected} status={adbStatus} onRefresh={refreshAdb} />
 
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
         <div className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800">
-          {(['all', 'online', 'warn'] as const).map((f) => (
+          {(['all', 'online', 'offline', 'warn'] as const).map((f) => (
             <button
               key={f}
+              type="button"
               onClick={() => setFilter(f)}
               className={`rounded-md px-2.5 py-1 font-medium transition ${
                 filter === f ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {f === 'all' ? `전체 (${stats.total})` : f === 'online' ? `온라인 (${stats.online})` : `주의 (${stats.warn})`}
+              {f === 'all'
+                ? `전체 (${stats.total})`
+                : f === 'online'
+                  ? `온라인 (${stats.online})`
+                  : f === 'offline'
+                    ? `오프라인 (${stats.offline})`
+                    : `주의 (${stats.warn})`}
             </button>
           ))}
         </div>
-        <button
-          className={`rounded-md px-2.5 py-1 ring-1 transition ${
-            showDetails ? 'bg-slate-800 text-sky-300 ring-sky-400/50' : 'ring-slate-700 hover:text-slate-200'
-          }`}
-          onClick={() => setShowDetails((v) => !v)}
-        >
-          {showDetails ? '상세 수치 숨기기' : '상세 수치 보기'}
-        </button>
+
+        <div className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800">
+          {(['name', 'attention', 'battery'] as const).map((s) => (
+            <button
+              key={s}
+              type="button"
+              onClick={() => setSortMode(s)}
+              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                sortMode === s ? 'bg-slate-700 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {s === 'name' ? '이름순' : s === 'attention' ? '문제 먼저' : '배터리 낮은 순'}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800">
+          {(['screen', 'detail'] as const).map((v) => (
+            <button
+              key={v}
+              type="button"
+              onClick={() => setViewMode(v)}
+              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                viewMode === v ? 'bg-slate-700 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {v === 'screen' ? '화면 중심' : '상세 카드'}
+            </button>
+          ))}
+        </div>
+
+        {viewMode === 'detail' && (
+          <button
+            type="button"
+            className={`rounded-md px-2.5 py-1 ring-1 transition ${
+              showDetails ? 'bg-slate-800 text-sky-300 ring-sky-400/50' : 'ring-slate-700 hover:text-slate-200'
+            }`}
+            onClick={() => setShowDetails((v) => !v)}
+          >
+            {showDetails ? '상세 수치 숨기기' : '상세 수치 보기'}
+          </button>
+        )}
+
         <span className="mx-1 hidden h-4 w-px bg-slate-800 sm:block" />
         <button
+          type="button"
           className="rounded-md px-2 py-1 ring-1 ring-slate-700 hover:text-slate-200"
           onClick={() => setSelected(new Set(visibleDevices.map((d) => d.serial)))}
         >
           전체 선택
         </button>
         <button
+          type="button"
           className="rounded-md px-2 py-1 ring-1 ring-slate-700 hover:text-slate-200"
           onClick={() => setSelected(new Set(devices.filter((d) => d.status === 'OFFLINE').map((d) => d.serial)))}
         >
           오프라인만 선택
         </button>
         <button
+          type="button"
           className="rounded-md px-2 py-1 ring-1 ring-slate-700 hover:text-slate-200 disabled:opacity-40"
           disabled={selected.size === 0}
           onClick={() => setSelected(new Set())}
@@ -250,26 +403,51 @@ export default function App() {
         <div className="grid flex-1 place-items-center rounded-xl border border-dashed border-slate-700 py-24 text-slate-500">
           {devices.length === 0
             ? connected
-              ? '아직 접속한 Quest 가 없습니다'
+              ? '아직 접속한 기기가 없습니다'
               : '서버에 연결하는 중…'
             : '선택한 필터에 해당하는 기기가 없습니다'}
         </div>
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(250px,1fr))] gap-3">
-          {visibleDevices.map((d) => (
-            <DeviceCard
-              key={d.serial}
-              device={d}
-              frame={frames[d.serial]}
-              gridMirror={gridMirror}
-              showDetails={showDetails}
-              selected={selected.has(d.serial)}
-              now={now}
-              onToggle={toggle}
-              onInspect={openInspect}
-              onRename={(serial, alias) => void sendCommand({ target: serial, action: 'SET_ALIAS', params: { alias } })}
-              onRemove={(serial) => void removeDevice(serial)}
-            />
+        <div className="flex flex-col gap-5">
+          {groups.map((group) => (
+            <GroupSection
+              key={group.id}
+              group={group}
+              selected={selected}
+              minTilePx={viewMode === 'screen' ? 280 : 250}
+              onSelectGroup={toggleGroup}
+            >
+              {group.devices.map((d) =>
+                viewMode === 'screen' ? (
+                  <DeviceTile
+                    key={d.serial}
+                    device={d}
+                    frameStore={frameStore}
+                    gridMirror={gridMirror}
+                    selected={selected.has(d.serial)}
+                    now={now}
+                    onToggle={toggle}
+                    onInspect={openInspect}
+                  />
+                ) : (
+                  <DeviceCard
+                    key={d.serial}
+                    device={d}
+                    frameStore={frameStore}
+                    adbStatus={adbStatus}
+                    adbByIp={adbByIp}
+                    gridMirror={gridMirror}
+                    showDetails={showDetails}
+                    selected={selected.has(d.serial)}
+                    now={now}
+                    onToggle={toggle}
+                    onInspect={openInspect}
+                    onRename={(serial, alias) => void sendCommand({ target: serial, action: 'SET_ALIAS', params: { alias } })}
+                    onRemove={(serial) => void removeDevice(serial)}
+                  />
+                ),
+              )}
+            </GroupSection>
           ))}
         </div>
       )}
@@ -277,7 +455,7 @@ export default function App() {
       {inspectedDevice && (
         <MirrorModal
           device={inspectedDevice}
-          frame={frames[inspectedDevice.serial]}
+          frameStore={frameStore}
           busy={busy}
           onSend={(req) => void sendCommand({ ...req, target: inspectedDevice.serial })}
           onClose={closeInspect}
@@ -294,7 +472,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-50">새 Quest 기기 추가 방법 (초보자용 3단계)</h2>
+              <h2 className="text-base font-semibold text-slate-50">새 기기 추가 방법 (초보자용 3단계)</h2>
               <button
                 type="button"
                 onClick={() => setShowAddGuide(false)}
@@ -307,13 +485,13 @@ export default function App() {
               <li className="rounded-lg bg-slate-950/70 p-3 ring-1 ring-slate-800">
                 <div className="font-semibold text-sky-300">1단계 · 같은 Wi-Fi 연결</div>
                 <p className="mt-1 text-xs text-slate-400">
-                  새 Quest 전원을 켜고, 이 관제 PC와 <strong>같은 Wi-Fi</strong>에 연결해 주세요.
+                  새 기기 전원을 켜고, 이 관제 PC와 <strong>같은 Wi-Fi</strong>에 연결해 주세요.
                 </p>
               </li>
               <li className="rounded-lg bg-slate-950/70 p-3 ring-1 ring-slate-800">
                 <div className="font-semibold text-sky-300">2단계 · USB 케이블 연결 후 아래 버튼 클릭</div>
                 <p className="mt-1 text-xs text-slate-400">
-                  Quest 화면이 켜진 상태에서 USB로 PC에 꽂고(헤드셋 내 &lsquo;USB 디버깅 허용&rsquo; 창이 뜨면{' '}
+                  기기 화면이 켜진 상태에서 USB로 PC에 꽂고(헤드셋 내 &lsquo;USB 디버깅 허용&rsquo; 창이 뜨면{' '}
                   <strong>항상 허용</strong>), 아래에서 기기 이름을 정해 바로 등록하세요.
                 </p>
               </li>
@@ -330,11 +508,11 @@ export default function App() {
               <div className="font-semibold text-amber-300">현장 운영 주의사항</div>
               <ul className="mt-1 list-disc space-y-1 pl-4 text-amber-100/90">
                 <li>
-                  <strong>Wi-Fi 변경 시:</strong> Quest IP가 바뀌는 것은 무관하지만, <strong>관제 PC의 IP</strong>가
+                  <strong>Wi-Fi 변경 시:</strong> 기기 IP가 바뀌는 것은 무관하지만, <strong>관제 PC의 IP</strong>가
                   바뀌면 USB로 다시 등록해야 합니다. 전용 공유기에서 PC IP를 고정해 두면 재등록이 필요 없습니다.
                 </li>
                 <li>
-                  <strong>인터넷 없는 환경:</strong> 로컬 공유기만으로도 동작합니다. Quest에서 &lsquo;인터넷 연결
+                  <strong>인터넷 없는 환경:</strong> 로컬 공유기만으로도 동작합니다. 기기에서 &lsquo;인터넷 연결
                   없음&rsquo; 알림이 뜨면 <strong>연결 유지</strong>를 선택하세요.
                 </li>
                 <li>

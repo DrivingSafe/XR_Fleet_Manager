@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CommandRequest,
   DashboardMessage,
   DeviceCommandResult,
   DeviceSnapshot,
 } from '@protocol';
+import { FrameStore } from './frameStore';
 
 const HOST = import.meta.env.VITE_SERVER_HOST ?? window.location.hostname;
 const WS_URL = `ws://${HOST}:${import.meta.env.VITE_WS_PORT ?? 8080}/dashboard`;
@@ -14,14 +15,6 @@ export interface CommandRun {
   action: CommandRequest['action'];
   at: number;
   results: DeviceCommandResult[];
-}
-
-export interface DeviceFrame {
-  data: string;
-  mimeType?: 'image/jpeg' | 'image/png';
-  width: number;
-  height: number;
-  timestamp: number;
 }
 
 export interface InstalledApp {
@@ -40,8 +33,8 @@ export interface ProvisionResult {
 export interface QuestSocket {
   /** alias 오름차순(자연 정렬) 기기 목록 */
   devices: DeviceSnapshot[];
-  /** 기기별 최신 미러링 프레임 */
-  frames: Record<string, DeviceFrame>;
+  /** 외부 프레임 스토어 (rAF 배칭) */
+  frameStore: FrameStore;
   /** 서버 WebSocket 연결 여부 */
   connected: boolean;
   /** 명령 전송 중 */
@@ -60,13 +53,16 @@ export interface QuestSocket {
 
 /**
  * 관제 서버와의 실시간 동기화.
- *  - WS /dashboard : SNAPSHOT(최초 전체) → DEVICE_UPDATE(기기별 증분) / COMMAND_RESULT
+ *  - WS /dashboard : SNAPSHOT(최초 전체) → DEVICE_UPDATE / DEVICE_FRAME / COMMAND_RESULT
  *  - HTTP POST /api/commands : 명령 전송 (처리 완료 후 기기별 결과 반환)
  * 끊기면 1s → 5s 백오프로 자동 재연결하며, 재연결 시 SNAPSHOT 으로 상태가 복구된다.
  */
 export function useQuestSocket(): QuestSocket {
   const [devices, setDevices] = useState<Record<string, DeviceSnapshot>>({});
-  const [frames, setFrames] = useState<Record<string, DeviceFrame>>({});
+  const frameStoreRef = useRef<FrameStore | null>(null);
+  if (!frameStoreRef.current) frameStoreRef.current = new FrameStore();
+  const frameStore = frameStoreRef.current;
+
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [lastRun, setLastRun] = useState<CommandRun | null>(null);
@@ -97,16 +93,13 @@ export function useQuestSocket(): QuestSocket {
         } else if (msg.type === 'DEVICE_UPDATE') {
           setDevices((prev) => ({ ...prev, [msg.device.serial]: msg.device }));
         } else if (msg.type === 'DEVICE_FRAME') {
-          setFrames((prev) => ({
-            ...prev,
-            [msg.serial]: {
-              data: msg.data,
-              mimeType: msg.mimeType,
-              width: msg.width,
-              height: msg.height,
-              timestamp: msg.timestamp,
-            },
-          }));
+          frameStore.set(msg.serial, {
+            data: msg.data,
+            mimeType: msg.mimeType,
+            width: msg.width,
+            height: msg.height,
+            timestamp: msg.timestamp,
+          });
         } else if (msg.type === 'COMMAND_RESULT') {
           setLastRun({ action: msg.action, at: Date.now(), results: msg.results });
         }
@@ -126,7 +119,7 @@ export function useQuestSocket(): QuestSocket {
       window.clearTimeout(timer);
       ws?.close();
     };
-  }, []);
+  }, [frameStore]);
 
   const sendCommand = useCallback(async (req: CommandRequest) => {
     setBusy(true);
@@ -187,30 +180,26 @@ export function useQuestSocket(): QuestSocket {
     }
   }, []);
 
-  const clearFrames = useCallback((serial?: string) => {
-    if (!serial) {
-      setFrames({});
-      return;
-    }
-    setFrames((prev) => {
-      if (!(serial in prev)) return prev;
-      const next = { ...prev };
-      delete next[serial];
-      return next;
-    });
-  }, []);
+  const clearFrames = useCallback(
+    (serial?: string) => {
+      frameStore.clear(serial);
+    },
+    [frameStore],
+  );
 
   const dismissResult = useCallback(() => {
     setLastRun(null);
     setError(null);
   }, []);
 
-  const list = Object.values(devices).sort((a, b) =>
-    a.alias.localeCompare(b.alias, undefined, { numeric: true }),
+  const list = useMemo(
+    () => Object.values(devices).sort((a, b) => a.alias.localeCompare(b.alias, undefined, { numeric: true })),
+    [devices],
   );
+
   return {
     devices: list,
-    frames,
+    frameStore,
     connected,
     busy,
     lastRun,

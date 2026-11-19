@@ -1,10 +1,28 @@
+import { memo, useSyncExternalStore } from 'react';
 import type { DeviceSnapshot } from '@protocol';
-import type { DeviceFrame } from '../hooks/useQuestSocket';
-import EyeFrameView from './EyeFrameView';
+import type { AdbWirelessDevice, WirelessAdbStatus } from '../hooks/useAdbStatus';
+import type { FrameStore } from '../hooks/frameStore';
+import {
+  TEMP_HOT,
+  TEMP_WARN,
+  TONE,
+  adbView,
+  agoText,
+  batteryTone,
+  linkState,
+  rssiBars,
+  scrcpyView,
+  warnReasons,
+  wifiTone,
+} from '../lib/status';
+import FrameView from './FrameView';
+import StatusChip from './StatusChip';
 
 interface Props {
   device: DeviceSnapshot;
-  frame?: DeviceFrame;
+  frameStore: FrameStore;
+  adbStatus: WirelessAdbStatus | null;
+  adbByIp: Map<string, AdbWirelessDevice>;
   gridMirror: boolean;
   showDetails: boolean;
   selected: boolean;
@@ -15,42 +33,11 @@ interface Props {
   onRemove: (serial: string) => void;
 }
 
-const TEMP_WARN = 41;
-const TEMP_HOT = 45;
-
-function ago(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}초 전`;
-  if (s < 3600) return `${Math.floor(s / 60)}분 전`;
-  return `${Math.floor(s / 3600)}시간 전`;
-}
-
-/** RSSI(dBm) → 0~4 칸 */
-function rssiBars(rssi: number): number {
-  if (rssi <= -100 || rssi >= 0) return 0;
-  if (rssi >= -55) return 4;
-  if (rssi >= -65) return 3;
-  if (rssi >= -75) return 2;
-  return 1;
-}
-
-function Badge({ children, tone }: { children: React.ReactNode; tone: 'amber' | 'sky' | 'rose' | 'slate' }) {
-  const tones = {
-    amber: 'bg-amber-400/15 text-amber-300 ring-amber-400/30',
-    sky: 'bg-sky-400/15 text-sky-300 ring-sky-400/30',
-    rose: 'bg-rose-400/15 text-rose-300 ring-rose-400/30',
-    slate: 'bg-slate-400/10 text-slate-400 ring-slate-400/20',
-  };
-  return (
-    <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset ${tones[tone]}`}>
-      {children}
-    </span>
-  );
-}
-
-export default function DeviceCard({
+export default memo(function DeviceCard({
   device: d,
-  frame,
+  frameStore,
+  adbStatus,
+  adbByIp,
   gridMirror,
   showDetails,
   selected,
@@ -60,14 +47,21 @@ export default function DeviceCard({
   onRename,
   onRemove,
 }: Props) {
-  const online = d.status === 'ONLINE';
-  const lowBattery = d.battery >= 0 && d.battery < 20 && !d.isCharging;
-  const highTemp = d.temperature >= TEMP_HOT;
-  const highRam = (d.ramUsedPct ?? 0) >= 85;
-  const lowStorage = d.storageFreeGb !== undefined && d.storageFreeGb >= 0 && d.storageFreeGb < 5;
-  const hasWarning = lowBattery || highTemp || highRam || lowStorage;
-  const tempTone = highTemp ? 'text-rose-400' : d.temperature >= TEMP_WARN ? 'text-amber-300' : 'text-slate-200';
+  const frame = useSyncExternalStore(
+    (cb) => frameStore.subscribeDevice(d.serial, cb),
+    () => frameStore.get(d.serial),
+  );
+
+  const link = linkState(d, now);
+  const online = link.kind === 'online';
+  const warns = warnReasons(d);
+  const batTone = batteryTone(d.battery, d.isCharging);
+  const tempTone = d.temperature >= TEMP_HOT ? 'text-rose-400' : d.temperature >= TEMP_WARN ? 'text-amber-300' : 'text-slate-200';
+  const wTone = wifiTone(d.wifiRssi);
   const bars = rssiBars(d.wifiRssi);
+  const adb = adbView(d, adbStatus, adbByIp);
+  const scrcpy = scrcpyView(adbStatus, adb.wireless);
+  const isMirroring = frameStore.isFresh(d.serial, now, 10_000);
 
   return (
     <div
@@ -89,11 +83,8 @@ export default function DeviceCard({
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span
-              className={`h-2.5 w-2.5 shrink-0 rounded-full ${online ? 'live-dot bg-emerald-400' : 'bg-slate-600'}`}
-              title={online ? 'ONLINE' : 'OFFLINE'}
-            />
+          <div className="flex items-center gap-1.5">
+            <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${TONE[link.tone].dot}`} title={link.label} />
             <span className="truncate text-base font-semibold text-slate-50">{d.alias}</span>
             {d.agentConnected && (
               <button
@@ -128,13 +119,13 @@ export default function DeviceCard({
       <div>
         <div className="mb-1 flex items-baseline justify-between text-xs">
           <span className="text-slate-400">배터리{d.isCharging ? ' ⚡ 충전 중' : ''}</span>
-          <span className={`font-semibold tabular-nums ${lowBattery ? 'text-rose-400' : 'text-slate-100'}`}>
+          <span className={`font-semibold tabular-nums ${TONE[batTone].text}`}>
             {d.battery >= 0 ? `${d.battery}%` : '—'}
           </span>
         </div>
         <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
           <div
-            className={`h-full rounded-full ${lowBattery ? 'bg-rose-500' : d.isCharging ? 'bg-emerald-400' : 'bg-sky-400'}`}
+            className={`h-full rounded-full ${TONE[batTone].bar}`}
             style={{ width: `${Math.max(0, Math.min(100, d.battery))}%` }}
           />
         </div>
@@ -153,7 +144,7 @@ export default function DeviceCard({
               {[1, 2, 3, 4].map((i) => (
                 <span
                   key={i}
-                  className={`w-[3px] rounded-sm ${i <= bars ? 'bg-emerald-400' : 'bg-slate-700'}`}
+                  className={`w-[3px] rounded-sm ${i <= bars ? TONE[wTone].bar : 'bg-slate-700'}`}
                   style={{ height: 4 + i * 3 }}
                 />
               ))}
@@ -171,38 +162,42 @@ export default function DeviceCard({
         </div>
       </div>
 
-      {/* 시스템 상태 (상세 보기 켜짐 또는 경고 발생 시 표시) */}
-      {(showDetails || hasWarning) &&
+      {/* 상세 수치 */}
+      {(showDetails || warns.length > 0) &&
         (d.ramUsedPct !== undefined ||
           d.storageFreeGb !== undefined ||
           d.volumePct !== undefined ||
           d.screenOn !== undefined) && (
-        <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-950/60 px-2.5 py-1.5 text-[11px] ring-1 ring-slate-800/80">
-          <div>
-            <div className="text-[10px] text-slate-500">RAM</div>
-            <div className={`font-semibold tabular-nums ${(d.ramUsedPct ?? 0) >= 85 ? 'text-rose-400' : 'text-slate-200'}`}>
-              {d.ramUsedPct !== undefined && d.ramUsedPct >= 0 ? `${d.ramUsedPct}%` : '—'}
+          <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-950/60 px-2.5 py-1.5 text-[11px] ring-1 ring-slate-800/80">
+            <div>
+              <div className="text-[10px] text-slate-500">RAM</div>
+              <div className={`font-semibold tabular-nums ${(d.ramUsedPct ?? 0) >= 85 ? 'text-rose-400' : 'text-slate-200'}`}>
+                {d.ramUsedPct !== undefined && d.ramUsedPct >= 0 ? `${d.ramUsedPct}%` : '—'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-500">저장여유</div>
+              <div
+                className={`font-semibold tabular-nums ${
+                  d.storageFreeGb !== undefined && d.storageFreeGb < 5 ? 'text-amber-300' : 'text-slate-200'
+                }`}
+              >
+                {d.storageFreeGb !== undefined && d.storageFreeGb >= 0 ? `${d.storageFreeGb.toFixed(1)}GB` : '—'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-500">볼륨 · 화면</div>
+              <div className="font-semibold tabular-nums text-slate-200">
+                {d.volumePct !== undefined && d.volumePct >= 0 ? (d.volumePct === 0 ? '🔇0%' : `🔊${d.volumePct}%`) : '—'}{' '}
+                <span className={d.screenOn === false ? 'text-slate-500' : 'text-emerald-300'}>
+                  {d.screenOn === undefined ? '' : d.screenOn ? '· 켜짐' : '· 슬립'}
+                </span>
+              </div>
             </div>
           </div>
-          <div>
-            <div className="text-[10px] text-slate-500">저장여유</div>
-            <div className={`font-semibold tabular-nums ${(d.storageFreeGb ?? 99) < 5 ? 'text-amber-300' : 'text-slate-200'}`}>
-              {d.storageFreeGb !== undefined && d.storageFreeGb >= 0 ? `${d.storageFreeGb.toFixed(1)}GB` : '—'}
-            </div>
-          </div>
-          <div>
-            <div className="text-[10px] text-slate-500">볼륨 · 화면</div>
-            <div className="font-semibold tabular-nums text-slate-200">
-              {d.volumePct !== undefined && d.volumePct >= 0 ? (d.volumePct === 0 ? '🔇0%' : `🔊${d.volumePct}%`) : '—'}{' '}
-              <span className={d.screenOn === false ? 'text-slate-500' : 'text-emerald-300'}>
-                {d.screenOn === undefined ? '' : d.screenOn ? '· 켜짐' : '· 슬립'}
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
+        )}
 
-      {/* 실시간 화면 미리보기 (상단 '화면 모니터링'이 켜져 있을 때만 표시) */}
+      {/* 실시간 미리보기 */}
       {gridMirror && (
         <div
           onClick={(e) => {
@@ -213,22 +208,13 @@ export default function DeviceCard({
           className={`relative aspect-video w-full overflow-hidden rounded-lg bg-slate-950 ring-1 ring-slate-700/80 ${
             online ? 'hover:ring-sky-400' : ''
           }`}
-          title={online ? '클릭하여 실시간 화면 보기' : undefined}
+          title={online ? '클릭하여 확대 보기' : undefined}
         >
           {online && frame ? (
-            <>
-              <EyeFrameView
-                src={`data:${frame.mimeType ?? 'image/jpeg'};base64,${frame.data}`}
-                alt={`${d.alias} 미리보기`}
-                eye={frame.mimeType === 'image/png' ? 'left' : 'both'}
-              />
-              <span className="absolute right-1.5 bottom-1.5 rounded bg-slate-950/75 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
-                확대 보기
-              </span>
-            </>
+            <FrameView frame={frame} alt={`${d.alias} 미리보기`} />
           ) : (
             <div className="grid h-full place-items-center px-2 text-center text-[11px] text-slate-500">
-              {online ? '화면 프레임 수신 중…' : '오프라인'}
+              {online ? '화면 수신 대기…' : link.label}
             </div>
           )}
         </div>
@@ -245,23 +231,23 @@ export default function DeviceCard({
                 e.stopPropagation();
                 onInspect(d.serial);
               }}
-              title={d.sdkConnected ? 'Unity SDK 10fps 실시간 화면 보기' : '무선 ADB 폴백 화면 보기'}
               className="rounded px-1.5 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-sky-400/40 hover:bg-sky-400/15"
             >
               📺 화면 보기
             </button>
           )}
         </div>
-        <div className="break-all font-mono text-[11px] text-slate-200">
-          {d.foregroundPackage || '—'}
-        </div>
+        <div className="break-all font-mono text-[11px] text-slate-200">{d.foregroundPackage || '—'}</div>
       </div>
 
+      {/* 칩 & 액션 */}
       <div className="flex flex-wrap items-center gap-1.5">
-        {d.kioskLocked && <Badge tone="amber">🔒 앱 고정</Badge>}
-        {d.sdkConnected && <Badge tone="sky">고속 연동</Badge>}
-        {!d.agentConnected && <Badge tone="rose">오프라인 · ADB 대기</Badge>}
-        {!d.kioskLocked && !d.sdkConnected && d.agentConnected && <Badge tone="slate">대기</Badge>}
+        <StatusChip label={link.label} tone={link.tone} dot />
+        <StatusChip label={adb.label} tone={adb.tone} />
+        {scrcpy.label !== '—' && <StatusChip label={scrcpy.label} tone={scrcpy.tone} />}
+        {d.kioskLocked && <StatusChip label="🔒 앱 고정" tone="warn" />}
+        {d.sdkConnected && <StatusChip label="고속 연동" tone="info" />}
+        {isMirroring && <StatusChip label="미러링 중" tone="info" />}
         {!online && (
           <button
             type="button"
@@ -275,8 +261,8 @@ export default function DeviceCard({
             삭제
           </button>
         )}
-        <span className="ml-auto text-[11px] text-slate-500">{ago(now - d.lastSeen)}</span>
+        <span className="ml-auto text-[11px] text-slate-500">{agoText(now - d.lastSeen)}</span>
       </div>
     </div>
   );
-}
+});

@@ -1,25 +1,22 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { CommandRequest, DeviceSnapshot } from '@protocol';
-import type { DeviceFrame } from '../hooks/useQuestSocket';
-import EyeFrameView, { type EyeMode } from './EyeFrameView';
+import type { FrameStore } from '../hooks/frameStore';
+import FrameView from './FrameView';
 
 interface Props {
   device: DeviceSnapshot;
-  frame?: DeviceFrame;
+  frameStore: FrameStore;
   busy: boolean;
   onSend: (req: Omit<CommandRequest, 'target'>) => void;
   onClose: () => void;
 }
 
-const EYE_OPTIONS: Array<{ id: EyeMode; label: string }> = [
-  { id: 'left', label: '좌안 캐스팅' },
-  { id: 'right', label: '우안 캐스팅' },
-  { id: 'both', label: '양안 원본' },
-];
-
-export default function MirrorModal({ device: d, frame, busy, onSend, onClose }: Props) {
+export default function MirrorModal({ device: d, frameStore, busy, onSend, onClose }: Props) {
+  const frame = useSyncExternalStore(
+    (cb) => frameStore.subscribeDevice(d.serial, cb),
+    () => frameStore.get(d.serial),
+  );
   const [scene, setScene] = useState('0');
-  const [eye, setEye] = useState<EyeMode>(() => (d.sdkConnected ? 'both' : 'left'));
   const [waitedSec, setWaitedSec] = useState(0);
   const pkg = d.foregroundPackage;
 
@@ -51,60 +48,34 @@ export default function MirrorModal({ device: d, frame, busy, onSend, onClose }:
           <div>
             <div className="flex items-center gap-2">
               <span className={`h-2.5 w-2.5 rounded-full ${d.status === 'ONLINE' ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-              <h2 className="text-base font-semibold text-slate-50">
-                {d.alias} · 실시간 화면 보기 ({d.sdkConnected ? 'Unity SDK · 240×135 @ 60fps' : '무선 ADB 폴백'})
-              </h2>
+              <h2 className="text-base font-semibold text-slate-50">{d.alias} · 실시간 화면 (전체 시야)</h2>
             </div>
             <div className="mt-0.5 font-mono text-xs text-slate-400">
               {d.serial} · {pkg || '포그라운드 없음'} · 배터리 {d.battery >= 0 ? `${d.battery}%` : '—'}
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="flex rounded-lg bg-slate-950 p-0.5 ring-1 ring-slate-800" role="group" aria-label="시점 선택">
-              {EYE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setEye(opt.id)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                    eye === opt.id ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
-            >
-              ✕ 닫기
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
+          >
+            ✕ 닫기
+          </button>
         </div>
 
         <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-slate-950 ring-1 ring-slate-800">
           {d.status === 'ONLINE' && frame ? (
-            <EyeFrameView
-              src={`data:${frame.mimeType ?? 'image/jpeg'};base64,${frame.data}`}
-              alt={`${d.alias} 화면`}
-              eye={eye}
-            />
+            <FrameView frame={frame} alt={`${d.alias} 화면`} />
           ) : (
             <div className="grid h-full place-items-center px-6 text-center text-sm text-slate-400">
               {d.status !== 'ONLINE' ? (
                 <span>기기가 오프라인입니다</span>
               ) : (
                 <div className="flex flex-col items-center gap-1.5">
-                  <span className="animate-pulse text-slate-200">
-                    {d.sdkConnected
-                      ? `첫 화면 수신 대기 중… (예상 1초 이내 · 경과 ${waitedSec}초)`
-                      : `첫 화면 캡처·전송 중… (무선 ADB 예상 1~3초 · 경과 ${waitedSec}초)`}
-                  </span>
+                  <span className="animate-pulse text-slate-200">첫 화면 수신 대기 중… ({waitedSec}초)</span>
                   {waitedSec >= 6 && (
                     <span className="text-xs text-amber-300">
-                      응답이 지연되고 있습니다. 헤드셋 화면이 켜져 있는지(슬립 해제) 확인해 주세요.
+                      응답이 지연되고 있습니다. 헤드셋 착용 여부 및 화면 상태를 확인해 주세요.
                     </span>
                   )}
                 </div>
@@ -113,7 +84,6 @@ export default function MirrorModal({ device: d, frame, busy, onSend, onClose }:
           )}
         </div>
 
-        {/* 교육자 즉시 제어 바 */}
         <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
           <div className="flex items-center gap-1.5">
             <input
@@ -147,7 +117,7 @@ export default function MirrorModal({ device: d, frame, busy, onSend, onClose }:
             onClick={() => onSend({ action: 'WAKE_UP', params: {} })}
             className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-600 disabled:opacity-40"
           >
-            ☀ 화면 깨우기
+            ☀ 깨우기
           </button>
           <button
             type="button"
