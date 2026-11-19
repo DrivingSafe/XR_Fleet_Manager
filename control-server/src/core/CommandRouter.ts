@@ -12,6 +12,7 @@ import {
   type DeviceCommandResult,
   type DeviceSnapshot,
 } from '../types/protocol';
+import type { DeviceProfileRegistry } from '../devices/profiles';
 import type { DeviceRegistry } from './DeviceRegistry';
 
 export interface CommandRouterOptions {
@@ -47,6 +48,7 @@ export class CommandRouter {
     private readonly registry: DeviceRegistry,
     private readonly adb: AdbExecutor,
     opts: CommandRouterOptions = {},
+    private readonly profiles?: DeviceProfileRegistry,
   ) {
     this.ackTimeoutMs = opts.ackTimeoutMs ?? COMMAND_ACK_TIMEOUT_MS;
     this.log = opts.log ?? (() => undefined);
@@ -90,6 +92,13 @@ export class CommandRouter {
       message,
       durationMs: Date.now() - started,
     });
+
+    // ── 0) 프로파일 capability 게이트 (끄기 요청은 항상 허용) ──
+    const profile = this.profiles?.get(dev.deviceType);
+    const cap = action === 'SET_KIOSK' ? 'kiosk' : action === 'SET_MIRROR' ? 'mirror' : null;
+    if (profile && cap && !profile.capabilities[cap] && params.enabled !== false && params.enableKiosk !== false) {
+      return done('NONE', false, null, `${profile.label} 은(는) ${action} 을(를) 지원하지 않습니다`);
+    }
 
     // ── 1) Agent 단계 ──
     let agentOutcome: AgentOutcome = null;
@@ -155,7 +164,8 @@ export class CommandRouter {
   private resolveAdbParams(dev: DeviceSnapshot, action: string, params: CommandParams): CommandParams {
     if (action !== 'STOP_APP' || params.packageName) return params;
     const fg = dev.foregroundPackage;
-    if (!fg || PROTECTED_PREFIXES.some((p) => fg.startsWith(p))) return params;
+    const prefixes = this.profiles?.get(dev.deviceType).protectedPrefixes ?? PROTECTED_PREFIXES;
+    if (!fg || prefixes.some((p) => fg.startsWith(p))) return params;
     return { ...params, packageName: fg };
   }
 

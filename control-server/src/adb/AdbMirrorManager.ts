@@ -124,120 +124,149 @@ export class AdbMirrorManager {
   }
 
   private async loop(serial: string, state: MirrorSession): Promise<void> {
-    if (this.ffmpegBin) {
-      while (state.active) {
-        const framesSent = await this.runH264Stream(serial, state, this.ffmpegBin);
-        if (!state.active) break;
-        if (framesSent === 0) {
-          this.log(`[adb-mirror] h264 stream yielded 0 frames for ${serial}; falling back to screencap`);
-          break;
-        }
-      }
-    }
+    this.adb.holdMirror?.(state.ip);
 
-    while (state.active && this.adb.captureScreen) {
-      try {
-        const png = await this.adb.captureScreen({ serial, ip: state.ip });
-        if (!state.active) break;
-        if (png.length > 0) {
-          this.onFrame({
-            serial,
-            timestamp: Math.floor(Date.now() / 1000),
-            data: png.toString('base64'),
-            mimeType: 'image/png',
-          });
-        }
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        this.log(`[adb-mirror] stopped for ${serial}: ${msg}`);
-        this.stop(serial);
-        break;
-      }
-      if (!state.active) break;
-      await new Promise<void>((resolve) => {
-        state.timer = setTimeout(resolve, 50);
-      });
-    }
-  }
-
-  private runH264Stream(serial: string, state: MirrorSession, ffmpegBin: string): Promise<number> {
-    const adbBin = resolveAdbBin() ?? 'adb';
-    const target = `${state.ip}:5555`;
-
-    return new Promise<number>((resolve) => {
-      let framesSent = 0;
-      const connect = spawn(adbBin, ['connect', target], { stdio: 'ignore' });
-      state.procs.push(connect);
-
-      connect.on('close', () => {
-        if (!state.active) return resolve(framesSent);
-        const adbProc = spawn(
-          adbBin,
-          ['-s', target, 'exec-out', 'screenrecord', '--output-format=h264', '--bit-rate', '800000', '--size', '480x270', '--time-limit', '180', '-'],
-          { stdio: ['ignore', 'pipe', 'ignore'] },
-        );
-        const ffProc = spawn(
-          ffmpegBin,
-          ['-probesize', '32', '-analyzeduration', '0', '-fflags', 'nobuffer', '-flags', 'low_delay', '-f', 'h264', '-i', 'pipe:0', '-vf', 'fps=15', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '8', 'pipe:1'],
-          { stdio: ['pipe', 'pipe', 'ignore'] },
-        );
-        state.procs.push(adbProc, ffProc);
-        adbProc.stdout.pipe(ffProc.stdin);
-
-        let buf = Buffer.alloc(0);
-        ffProc.stdout.on('data', (chunk: Buffer) => {
+    while (state.active) {
+      if (this.ffmpegBin) {
+        let firstRun = true;
+        while (state.active) {
+          const framesSent = await this.runH264Stream(serial, state, this.ffmpegBin, firstRun);
+          firstRun = false;
           if (!state.active) return;
-          buf = Buffer.concat([buf, chunk]);
-          while (true) {
-            const soi = buf.indexOf(Buffer.from([0xff, 0xd8]));
-            if (soi === -1) {
-              buf = Buffer.alloc(0);
-              break;
-            }
-            const eoi = buf.indexOf(Buffer.from([0xff, 0xd9]), soi + 2);
-            if (eoi === -1) {
-              if (soi > 0) buf = buf.subarray(soi);
-              break;
-            }
-            const jpeg = buf.subarray(soi, eoi + 2);
-            buf = buf.subarray(eoi + 2);
-            framesSent++;
+          if (framesSent === 0) {
+            this.log(`[adb-mirror] h264 stream yielded 0 frames for ${serial}; falling back to screencap`);
+            break;
+          }
+        }
+      }
+
+      if (!this.adb.captureScreen) {
+        await new Promise<void>((resolve) => {
+          state.timer = setTimeout(resolve, 3_000);
+        });
+        continue;
+      }
+
+      const deadline = this.ffmpegBin ? Date.now() + 30_000 : Infinity;
+      let consecutiveFailures = 0;
+      while (state.active && Date.now() < deadline) {
+        try {
+          const png = await this.adb.captureScreen({ serial, ip: state.ip });
+          if (!state.active) return;
+          consecutiveFailures = 0;
+          if (png.length > 0) {
             this.onFrame({
               serial,
               timestamp: Math.floor(Date.now() / 1000),
-              data: jpeg.toString('base64'),
-              mimeType: 'image/jpeg',
+              data: png.toString('base64'),
+              mimeType: 'image/png',
             });
           }
+        } catch (e) {
+          consecutiveFailures++;
+          const msg = e instanceof Error ? e.message : String(e);
+          if (consecutiveFailures >= 5) {
+            this.log(`[adb-mirror] stopped for ${serial} after 5 failures: ${msg}`);
+            this.stop(serial);
+            return;
+          }
+          await new Promise<void>((resolve) => {
+            state.timer = setTimeout(resolve, consecutiveFailures * 1_000);
+          });
+          continue;
+        }
+        if (!state.active) return;
+        await new Promise<void>((resolve) => {
+          state.timer = setTimeout(resolve, 50);
         });
+      }
+    }
+  }
 
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          try {
-            adbProc.kill();
-          } catch {
-            /* ignore */
+  private runH264Stream(serial: string, state: MirrorSession, ffmpegBin: string, firstRun: boolean): Promise<number> {
+    const adbBin = resolveAdbBin() ?? 'adb';
+    const target = `${state.ip}:5555`;
+
+    const startPipeline = (resolve: (n: number) => void) => {
+      if (!state.active) return resolve(0);
+      let framesSent = 0;
+      const adbProc = spawn(
+        adbBin,
+        ['-s', target, 'exec-out', 'screenrecord', '--output-format=h264', '--bit-rate', '2000000', '--size', '640x360', '--time-limit', '180', '-'],
+        { stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      // raw h264 파이프 입력에 -fflags nobuffer 를 쓰면 출력이 0바이트가 되므로 금지
+      const ffProc = spawn(
+        ffmpegBin,
+        ['-hide_banner', '-loglevel', 'error', '-flags', 'low_delay', '-probesize', '65536', '-analyzeduration', '0', '-f', 'h264', '-i', 'pipe:0', '-an', '-vf', 'fps=15', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '6', '-flush_packets', '1', 'pipe:1'],
+        { stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+      state.procs.push(adbProc, ffProc);
+      adbProc.stdout.pipe(ffProc.stdin);
+
+      let buf = Buffer.alloc(0);
+      ffProc.stdout.on('data', (chunk: Buffer) => {
+        if (!state.active) return;
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          const soi = buf.indexOf(Buffer.from([0xff, 0xd8]));
+          if (soi === -1) {
+            buf = Buffer.alloc(0);
+            break;
           }
-          try {
-            ffProc.kill();
-          } catch {
-            /* ignore */
+          const eoi = buf.indexOf(Buffer.from([0xff, 0xd9]), soi + 2);
+          if (eoi === -1) {
+            if (soi > 0) buf = buf.subarray(soi);
+            break;
           }
-          resolve(framesSent);
-        };
-        ffProc.on('close', finish);
-        adbProc.on('close', () => {
-          try {
-            ffProc.stdin.end();
-          } catch {
-            /* ignore */
-          }
-        });
-        ffProc.on('error', finish);
-        adbProc.on('error', finish);
+          const jpeg = buf.subarray(soi, eoi + 2);
+          buf = buf.subarray(eoi + 2);
+          framesSent++;
+          this.onFrame({
+            serial,
+            timestamp: Math.floor(Date.now() / 1000),
+            data: jpeg.toString('base64'),
+            mimeType: 'image/jpeg',
+          });
+        }
       });
+
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        try {
+          adbProc.kill();
+        } catch {
+          /* ignore */
+        }
+        try {
+          ffProc.kill();
+        } catch {
+          /* ignore */
+        }
+        resolve(framesSent);
+      };
+      ffProc.on('close', finish);
+      adbProc.on('close', () => {
+        try {
+          ffProc.stdin.end();
+        } catch {
+          /* ignore */
+        }
+      });
+      ffProc.on('error', finish);
+      adbProc.on('error', finish);
+    };
+
+    return new Promise<number>((resolve) => {
+      if (!firstRun) {
+        startPipeline(resolve);
+        return;
+      }
+      const connect = spawn(adbBin, ['connect', target], { stdio: 'ignore' });
+      state.procs.push(connect);
+      connect.on('close', () => startPipeline(resolve));
       connect.on('error', () => resolve(0));
     });
   }

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { DeviceProfileRegistry } from '../devices/profiles';
 import { resolveAdbBin } from './AdbBackupExecutor';
 
 const execFileAsync = promisify(execFile);
@@ -52,6 +53,7 @@ export async function provisionUsbQuest(
   wsPort: number,
   requestedAlias?: string,
   isAgentConnected: (serial: string) => boolean = () => true,
+  profiles?: DeviceProfileRegistry,
 ): Promise<ProvisionResult> {
   const adb = resolveAdbBin() ?? 'adb';
   const apk = resolveAgentApk();
@@ -97,7 +99,14 @@ export async function provisionUsbQuest(
     return { ok: false, message: '관제 PC의 Wi-Fi/LAN IP 주소를 찾을 수 없습니다.' };
   }
   const serverUrl = `ws://${ip}:${wsPort}`;
-  const alias = requestedAlias?.trim() || `Quest-${serial.slice(-4)}`;
+  let prefix = 'Quest';
+  if (profiles) {
+    const manufacturer = await runAdb(adb, ['-s', serial, 'shell', 'getprop', 'ro.product.manufacturer'], 5_000).catch(() => '');
+    const model = await runAdb(adb, ['-s', serial, 'shell', 'getprop', 'ro.product.model'], 5_000).catch(() => '');
+    const typeId = profiles.detect({ manufacturer, model });
+    prefix = profiles.get(typeId).aliasPrefix || 'Quest';
+  }
+  const alias = requestedAlias?.trim() || `${prefix}-${serial.slice(-4)}`;
 
   try {
     await runAdb(adb, ['-s', serial, 'install', '-r', '-g', apk], 60_000);

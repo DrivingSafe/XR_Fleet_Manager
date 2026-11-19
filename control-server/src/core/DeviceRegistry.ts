@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WebSocket } from 'ws';
+import type { DeviceProfileRegistry } from '../devices/profiles';
 import {
   DEVICE_OFFLINE_TIMEOUT_MS,
   TARGET_ALL,
@@ -31,6 +32,7 @@ export class DeviceRegistry extends EventEmitter {
   constructor(
     private readonly offlineMs: number = DEVICE_OFFLINE_TIMEOUT_MS,
     private readonly persistPath?: string,
+    private readonly profiles?: DeviceProfileRegistry,
   ) {
     super();
     this.loadPersisted();
@@ -72,6 +74,9 @@ export class DeviceRegistry extends EventEmitter {
         ...(d.wifiLinkMbps !== undefined ? { wifiLinkMbps: d.wifiLinkMbps } : {}),
         ...(d.wifiFreqMhz !== undefined ? { wifiFreqMhz: d.wifiFreqMhz } : {}),
         ...(d.volumePct !== undefined ? { volumePct: d.volumePct } : {}),
+        deviceType: this.profiles ? this.profiles.detect(d) : (d.deviceType ?? 'QUEST'),
+        ...(d.manufacturer !== undefined ? { manufacturer: d.manufacturer } : {}),
+        ...(d.model !== undefined ? { model: d.model } : {}),
         foregroundPackage: a.foregroundPackage,
         kioskLocked: a.kioskLocked,
         sdkConnected: a.sdkConnected,
@@ -151,7 +156,13 @@ export class DeviceRegistry extends EventEmitter {
         if (!d?.serial) continue;
         this.entries.set(d.serial, {
           socket: null,
-          snapshot: { ...d, status: 'OFFLINE', agentConnected: false, sdkConnected: false },
+          snapshot: {
+            ...d,
+            deviceType: d.deviceType || 'QUEST',
+            status: 'OFFLINE',
+            agentConnected: false,
+            sdkConnected: false,
+          },
         });
       }
     } catch {

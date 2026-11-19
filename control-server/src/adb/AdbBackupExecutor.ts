@@ -1,9 +1,19 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Adb } from '@devicefarmer/adbkit';
 
 export function resolveAdbBin(): string | undefined {
   if (process.env.ADB_PATH && fs.existsSync(process.env.ADB_PATH)) return process.env.ADB_PATH;
+  // 이미 떠 있는 adb 서버와 같은 바이너리를 써서 버전 불일치 재시작을 방지
+  try {
+    const found = execFileSync('where.exe', ['adb'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (found && fs.existsSync(found)) return found;
+  } catch {
+    /* ignore */
+  }
   const root = path.resolve(__dirname, '../../..');
   const bundled = [
     path.join(root, 'prebuilt', 'tools', 'platform-tools', 'adb.exe'),
@@ -34,6 +44,8 @@ export interface AdbExecutor {
   captureScreen?(target: { serial: string; ip: string }): Promise<Buffer>;
   /** 미러링 종료 시 ADB TCP 세션 정리 */
   disconnectMirror?(ip: string): void;
+  /** 미러링 시작 시 해당 IP 세션을 유지 목록에 등록 */
+  holdMirror?(ip: string): void;
 }
 
 export interface AdbRunOptions {
@@ -94,6 +106,10 @@ export class AdbBackupExecutor implements AdbExecutor {
 
   captureScreen(target: { serial: string; ip: string }): Promise<Buffer> {
     return this.enqueue(target.ip, () => this.executeScreencap(target.ip));
+  }
+
+  holdMirror(ip: string): void {
+    this.mirrorConnected.add(ip);
   }
 
   disconnectMirror(ip: string): void {

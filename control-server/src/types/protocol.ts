@@ -62,6 +62,12 @@ export interface DeviceInfo {
   wifiFreqMhz?: number;
   /** 미디어 볼륨 (%) */
   volumePct?: number;
+  /** 제조사 (Build.MANUFACTURER) */
+  manufacturer?: string;
+  /** 모델명 (Build.MODEL) */
+  model?: string;
+  /** 프로비저닝으로 명시 지정된 기기 종류 */
+  deviceType?: string;
 }
 
 export interface AppState {
@@ -250,6 +256,15 @@ export function isTelemetryMessage(v: unknown): v is TelemetryMessage {
     isBool(d.isCharging) &&
     isNum(d.temperature) &&
     isNum(d.wifiRssi) &&
+    (d.screenOn === undefined || isBool(d.screenOn)) &&
+    (d.ramUsedPct === undefined || isNum(d.ramUsedPct)) &&
+    (d.storageFreeGb === undefined || isNum(d.storageFreeGb)) &&
+    (d.wifiLinkMbps === undefined || isNum(d.wifiLinkMbps)) &&
+    (d.wifiFreqMhz === undefined || isNum(d.wifiFreqMhz)) &&
+    (d.volumePct === undefined || isNum(d.volumePct)) &&
+    (d.manufacturer === undefined || isStr(d.manufacturer)) &&
+    (d.model === undefined || isStr(d.model)) &&
+    (d.deviceType === undefined || isStr(d.deviceType)) &&
     isObj(a) &&
     isStr(a.foregroundPackage) &&
     isBool(a.kioskLocked) &&
@@ -364,6 +379,9 @@ export interface DeviceSnapshot {
   wifiLinkMbps?: number;
   wifiFreqMhz?: number;
   volumePct?: number;
+  deviceType: string;
+  manufacturer?: string;
+  model?: string;
   foregroundPackage: string;
   kioskLocked: boolean;
   sdkConnected: boolean;

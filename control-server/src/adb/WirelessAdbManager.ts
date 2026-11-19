@@ -68,8 +68,52 @@ export interface ConnectResult {
  */
 export class WirelessAdbManager {
   private readonly previews = new Map<string, { proc: ChildProcess; title: string; startedAt: number }>();
+  private autoTimer: NodeJS.Timeout | null = null;
+  private autoBusy = false;
+  private readonly autoDone = new Set<string>();
+  private readonly autoRetryAfter = new Map<string, number>();
 
   constructor(private readonly log: (msg: string) => void = () => undefined) {}
+
+  startAutoWireless(intervalMs = 4_000): void {
+    if (this.autoTimer) return;
+    this.autoTimer = setInterval(() => void this.autoTick(), intervalMs);
+    this.autoTimer.unref();
+  }
+
+  stopAutoWireless(): void {
+    if (this.autoTimer) clearInterval(this.autoTimer);
+    this.autoTimer = null;
+  }
+
+  private async autoTick(): Promise<void> {
+    if (this.autoBusy) return;
+    this.autoBusy = true;
+    try {
+      const st = await this.getStatus();
+      const present = new Set(st.usbDevices.map((d) => d.serial));
+      for (const s of [...this.autoDone]) {
+        if (!present.has(s)) this.autoDone.delete(s);
+      }
+      const now = Date.now();
+      for (const d of st.usbDevices) {
+        if (d.state !== 'device' || this.autoDone.has(d.serial)) continue;
+        const retryAt = this.autoRetryAfter.get(d.serial) ?? 0;
+        if (now < retryAt) continue;
+        const res = await this.connectUsbWireless(d.serial);
+        if (res.ok) {
+          this.autoDone.add(d.serial);
+          this.autoRetryAfter.delete(d.serial);
+          this.log(`[auto-wireless] ${res.message}`);
+        } else {
+          this.autoRetryAfter.set(d.serial, now + 60_000);
+          this.log(`[auto-wireless] ${d.serial} failed (retry in 60s): ${res.message}`);
+        }
+      }
+    } finally {
+      this.autoBusy = false;
+    }
+  }
 
   private adbBin(): string | undefined {
     return resolveAdbBin();
@@ -142,16 +186,14 @@ export class WirelessAdbManager {
 
     const serial = chosen.serial;
     try {
-      this.log(`[wireless-adb] ${serial}: switching to tcpip 5555`);
-      await this.runAdb(['-s', serial, 'tcpip', '5555'], 10_000);
-      await new Promise((r) => setTimeout(r, 1_200));
-
-      const ipOut = await this.runAdb(['-s', serial, 'shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0'], 10_000);
-      let ip = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)/)?.[1];
-      if (!ip) {
-        const routeOut = await this.runAdb(['-s', serial, 'shell', 'ip', 'route'], 10_000);
-        ip = routeOut.match(/src\s+(\d+\.\d+\.\d+\.\d+)/)?.[1];
+      const curPort = await this.runAdb(['-s', serial, 'shell', 'getprop', 'service.adb.tcp.port'], 8_000).catch(() => '');
+      if (curPort.trim() !== '5555') {
+        this.log(`[wireless-adb] ${serial}: switching to tcpip 5555`);
+        await this.runAdb(['-s', serial, 'tcpip', '5555'], 10_000);
+        await this.runAdb(['-s', serial, 'wait-for-device'], 15_000).catch(() => undefined);
       }
+
+      const ip = await this.findWlanIp(serial);
       if (!ip) {
         return { ok: false, serial, message: 'Quest의 Wi-Fi(wlan0) IP를 찾을 수 없습니다. Wi-Fi 연결을 확인하세요.' };
       }
@@ -177,6 +219,20 @@ export class WirelessAdbManager {
         message: `무선 연결 중 오류: ${e instanceof Error ? e.message : String(e)}`,
       };
     }
+  }
+
+  private async findWlanIp(serial: string): Promise<string | undefined> {
+    for (let i = 0; i < 3; i++) {
+      const ipOut = await this.runAdb(['-s', serial, 'shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0'], 8_000).catch(() => '');
+      let ip = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)/)?.[1];
+      if (!ip) {
+        const routeOut = await this.runAdb(['-s', serial, 'shell', 'ip', 'route'], 8_000).catch(() => '');
+        ip = routeOut.match(/src\s+(\d+\.\d+\.\d+\.\d+)/)?.[1];
+      }
+      if (ip) return ip;
+      await new Promise((r) => setTimeout(r, 1_000));
+    }
+    return undefined;
   }
 
   async disconnectWireless(target: string): Promise<{ ok: boolean; message: string }> {

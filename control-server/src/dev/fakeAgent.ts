@@ -23,8 +23,11 @@ const url = args.find((a) => a.startsWith('--url='))?.slice(6) ?? 'ws://127.0.0.
 const silent = new Set(
   (args.find((a) => a.startsWith('--silent='))?.slice(9) ?? '').split(',').filter(Boolean).map(Number),
 );
+const maker = args.find((a) => a.startsWith('--maker='))?.slice(8);
+const model = args.find((a) => a.startsWith('--model='))?.slice(8);
+const deviceType = args.find((a) => a.startsWith('--type='))?.slice(7);
 
-const GAME = 'com.hdhyundai.vrtraining';
+const GAME = 'com.example.content';
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 
 class FakeQuest {
@@ -43,7 +46,7 @@ class FakeQuest {
   constructor(readonly index: number) {
     this.serial = `FAKE${String(index).padStart(10, '0')}`;
     this.alias = `Sim-${String(index).padStart(2, '0')}`;
-    this.ip = `192.168.0.${100 + index}`;
+    this.ip = `192.0.2.${100 + index}`;
   }
 
   start(): void {
@@ -81,6 +84,9 @@ class FakeQuest {
         isCharging: this.charging,
         temperature: Math.round(this.temp * 10) / 10,
         wifiRssi: this.rssi,
+        ...(maker ? { manufacturer: maker } : {}),
+        ...(model ? { model } : {}),
+        ...(deviceType ? { deviceType } : {}),
       },
       appState: { foregroundPackage: this.fg, kioskLocked: this.kiosk, sdkConnected: this.sdk },
     };

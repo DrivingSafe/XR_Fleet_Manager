@@ -9,6 +9,7 @@ import { provisionUsbQuest } from './adb/UsbProvisioner';
 import { WirelessAdbManager } from './adb/WirelessAdbManager';
 import { CommandRouter } from './core/CommandRouter';
 import { DeviceRegistry } from './core/DeviceRegistry';
+import { DeviceProfileRegistry } from './devices/profiles';
 import { isCommandRequest, parseAgentMessage, type DashboardMessage } from './types/protocol';
 
 const WS_PORT = Number(process.env.WS_PORT ?? 8080);
@@ -19,19 +20,21 @@ const ADB_SERVER_PORT = Number(process.env.ADB_SERVER_PORT ?? 5037);
 
 const log = (msg: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${msg}`);
 
-const registry = new DeviceRegistry(undefined, path.resolve(__dirname, '../data/devices.json'));
+const profiles = new DeviceProfileRegistry(path.resolve(__dirname, '../data/device-profiles.json'), log);
+const registry = new DeviceRegistry(undefined, path.resolve(__dirname, '../data/devices.json'), profiles);
 const adb = new AdbBackupExecutor({
   adbServerHost: ADB_SERVER_HOST,
   adbServerPort: ADB_SERVER_PORT,
   devicePort: ADB_DEVICE_PORT,
 });
-const router = new CommandRouter(registry, adb, { log });
+const router = new CommandRouter(registry, adb, { log }, profiles);
 const wirelessAdb = new WirelessAdbManager(log);
+wirelessAdb.startAutoWireless();
 const adbMirror = new AdbMirrorManager(
   adb,
   (f) => {
     if (dashboards.size === 0) return;
-    pushToDashboards({
+    pushFrameToDashboards({
       type: 'DEVICE_FRAME',
       serial: f.serial,
       timestamp: f.timestamp,
@@ -53,10 +56,21 @@ const wss = new WebSocketServer({ port: WS_PORT });
 const dashboards = new Set<WebSocket>();
 const alive = new WeakMap<WebSocket, boolean>();
 
+const FRAME_BACKPRESSURE_BYTES = 512 * 1024;
+
 function pushToDashboards(msg: DashboardMessage): void {
   const text = JSON.stringify(msg);
   for (const ws of dashboards) {
     if (ws.readyState === WebSocket.OPEN) ws.send(text);
+  }
+}
+
+function pushFrameToDashboards(msg: DashboardMessage): void {
+  const text = JSON.stringify(msg);
+  for (const ws of dashboards) {
+    if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < FRAME_BACKPRESSURE_BYTES) {
+      ws.send(text);
+    }
   }
 }
 
@@ -78,7 +92,7 @@ wss.on('connection', (ws, req) => {
       if (!dashboards.delete(ws)) return;
       if (dashboards.size === 0) {
         adbMirror.stopAll();
-        if (registry.list().some((d) => d.agentConnected && d.sdkConnected)) {
+        if (registry.list().some((d) => d.agentConnected)) {
           log('[ws] last dashboard disconnected; stopping mirror on active devices');
           void router.dispatch({ target: 'ALL', action: 'SET_MIRROR', params: { enabled: false } });
         }
@@ -100,7 +114,7 @@ wss.on('connection', (ws, req) => {
       registry.upsertTelemetry(msg, ws);
     } else if (msg.type === 'FRAME') {
       if (dashboards.size > 0) {
-        pushToDashboards({
+        pushFrameToDashboards({
           type: 'DEVICE_FRAME',
           serial: msg.serial,
           timestamp: msg.timestamp,
@@ -150,6 +164,10 @@ app.get('/api/devices', (_req, res) => {
   res.json({ devices: registry.list() });
 });
 
+app.get('/api/device-profiles', (_req, res) => {
+  res.json({ profiles: profiles.list() });
+});
+
 app.delete('/api/devices/:serial', (req, res) => {
   const ok = registry.remove(req.params.serial);
   if (!ok) {
@@ -167,7 +185,12 @@ app.delete('/api/devices/:serial', (req, res) => {
 app.post('/api/provision', async (req, res) => {
   const alias = typeof req.body?.alias === 'string' ? req.body.alias : undefined;
   log(`[api] provision USB Quest (alias=${alias ?? 'auto'})`);
-  const result = await provisionUsbQuest(WS_PORT, alias, (serial) => registry.get(serial)?.agentConnected === true);
+  const result = await provisionUsbQuest(
+    WS_PORT,
+    alias,
+    (serial) => registry.get(serial)?.agentConnected === true,
+    profiles,
+  );
   res.status(result.ok ? 200 : 400).json(result);
 });
 
@@ -226,10 +249,18 @@ app.post('/api/commands', async (req, res) => {
     return;
   }
   log(`[api] ${body.action} → ${targets.length} device(s) ${JSON.stringify(body.params ?? {})}`);
-  if (body.action === 'SET_MIRROR') {
-    adbMirror.syncDevices(targets, body.params?.enabled === true);
+  if (body.action === 'SET_MIRROR' && body.params?.enabled === false) {
+    adbMirror.syncDevices(targets, false);
   }
   const results = await router.dispatch(body);
+  if (body.action === 'SET_MIRROR' && body.params?.enabled === true) {
+    const succeeded = new Set(results.filter((r) => r.route === 'AGENT' && r.success).map((r) => r.serial));
+    for (const s of succeeded) adbMirror.stop(s);
+    const fallback = targets.filter(
+      (d) => !succeeded.has(d.serial) && profiles.get(d.deviceType).capabilities.mirror,
+    );
+    if (fallback.length > 0) adbMirror.syncDevices(fallback, true);
+  }
   pushToDashboards({ type: 'COMMAND_RESULT', action: body.action, results });
   const failed = results.filter((r) => !r.success).length;
   log(`[api] ${body.action} done: ${results.length - failed} ok, ${failed} failed`);
@@ -242,6 +273,7 @@ wss.on('listening', () => log(`WebSocket :${WS_PORT} (agents) / :${WS_PORT}/dash
 
 function shutdown(): void {
   log('shutting down');
+  wirelessAdb.stopAutoWireless();
   wirelessAdb.stopAllPreviews();
   adbMirror.stopAll();
   registry.stop();
