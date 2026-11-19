@@ -30,7 +30,7 @@ if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 # 루트 파일 복사
-foreach ($f in @("start-mdm.bat", ".gitignore", "README_COMPANY.md")) {
+foreach ($f in @("start-mdm.bat", ".gitignore", "README_COMPANY.md", "MANUAL.md", "HANDBACK.md")) {
     $src = Join-Path $Root $f
     if (Test-Path $src) { Copy-Item $src $stage -Force }
 }

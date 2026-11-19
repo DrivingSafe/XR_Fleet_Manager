@@ -114,8 +114,9 @@ export default function App() {
     if (!connected || fetchedProfiles.current) return;
     fetchedProfiles.current = true;
     void fetch(`${API_URL}/api/device-profiles`)
-      .then((res) => (res.ok ? (res.json() as Promise<ProfileInfo[]>) : []))
-      .then((list) => {
+      .then((res) => (res.ok ? (res.json() as Promise<{ profiles?: ProfileInfo[] } | ProfileInfo[]>) : null))
+      .then((data) => {
+        const list = Array.isArray(data) ? data : data?.profiles;
         if (Array.isArray(list) && list.length > 0) setProfiles(list);
       })
       .catch(() => {

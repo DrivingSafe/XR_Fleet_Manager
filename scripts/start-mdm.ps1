@@ -4,11 +4,15 @@
   1) Git 원격 저장소가 있으면 최신 코드/APK 자동 pull (업로드 없음)
   2) adb, scrcpy, ffmpeg 설치 여부 확인 및 미설치 시 자동 구성
   3) 의존성 미설치 시 npm install (ffmpeg-static 포함)
-  4) 포트 충돌 확인 후 control-server + admin-dashboard 실행 및 브라우저 오픈
+  4) 포트 8080 점유 확인 후 control-server + admin-dashboard 실행 (-Background 시 창 없이 logs/ 저장)
 #>
+param(
+    [switch]$Background
+)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $ToolsDir = Join-Path $Root "prebuilt\tools"
+$LogsDir = Join-Path $Root "logs"
 
 function Find-Exe($name, $extraPaths) {
     $cmd = Get-Command $name -ErrorAction SilentlyContinue
@@ -137,9 +141,21 @@ if ($ffmpegOk) {
     Write-Host "  -> ffmpeg 미확인 (npm install 시 자동 구성됨)" -ForegroundColor DarkYellow
 }
 
-# 4) 포트 8080 충돌 여부 확인 (점유 중이면 8090 사용)
-$listening = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort
-$wsPort = if ($listening -contains 8080) { 8090 } else { 8080 }
+# 4) 포트 8080 점유 확인 (Agent 기본 포트가 8080이므로 항상 8080 사용)
+$port8080 = Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($port8080) {
+    $proc = Get-Process -Id $port8080.OwningProcess -ErrorAction SilentlyContinue
+    if ($proc -and $proc.ProcessName -eq 'node') {
+        Write-Host "  -> 기존 node 서버(PID $($proc.Id)) 종료 후 재시작..." -ForegroundColor Yellow
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+    } else {
+        $pname = if ($proc) { "$($proc.ProcessName) (PID $($proc.Id))" } else { "PID $($port8080.OwningProcess)" }
+        throw "포트 8080이 다른 프로세스($pname)에 의해 점유되어 있습니다. 종료 후 다시 실행해 주세요."
+    }
+}
+
+$wsPort = 8080
 Write-Host "[4/5] 서버 실행 (WS_PORT=$wsPort, HTTP=3000, Web=5173)..." -ForegroundColor Yellow
 
 $serverDir = Join-Path $Root "control-server"
@@ -147,9 +163,20 @@ $dashDir = Join-Path $Root "admin-dashboard"
 $adbEnv = if ($tools.adb) { "`$env:ADB_PATH='$($tools.adb)'; " } else { "" }
 $scrcpyEnv = if ($tools.scrcpy) { "`$env:SCRCPY_PATH='$($tools.scrcpy)'; " } else { "" }
 
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; npm run dev"
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
+if ($Background) {
+    New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+    $serverOut = Join-Path $LogsDir "control-server.log"
+    $serverErr = Join-Path $LogsDir "control-server.err.log"
+    $dashOut = Join-Path $LogsDir "admin-dashboard.log"
+    $dashErr = Join-Path $LogsDir "admin-dashboard.err.log"
+    Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; npm run dev"
+    Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $dashOut -RedirectStandardError $dashErr -ArgumentList "-NoProfile", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
+    Write-Host "[5/5] 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
+} else {
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; npm run dev"
+    Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
 
-Start-Sleep -Seconds 3
-Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
-Start-Process "http://localhost:5173/"
+    Start-Sleep -Seconds 3
+    Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
+    Start-Process "http://localhost:5173/"
+}
