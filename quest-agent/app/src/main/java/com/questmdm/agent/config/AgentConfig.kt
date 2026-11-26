@@ -27,6 +27,8 @@ class AgentConfig(context: Context) {
         private const val KEY_KIOSK_PACKAGE = "kioskPackage"
         private const val KEY_KIOSK_EXEMPT = "kioskExempt"
         private const val KEY_DEVICE_TYPE = "deviceType"
+        private const val KEY_KEEP_AWAKE = "keepAwake"
+        private const val KEY_SAVED_BRIGHTNESS = "savedBrightness"
 
         const val DEFAULT_SERVER_URL = "ws://192.168.0.10:8080"
 
@@ -74,6 +76,20 @@ class AgentConfig(context: Context) {
         get() = prefs.getString(KEY_DEVICE_TYPE, null)?.takeIf { it.isNotBlank() }
         set(value) {
             prefs.edit().putString(KEY_DEVICE_TYPE, value?.trim()).apply()
+        }
+
+    /** OS 깊은 슬립(Quest 3S SensorLockActivity 유발) 진입을 막기 위한 상시 화면 유지 여부 (기본 true) */
+    var keepAwake: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_AWAKE, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_KEEP_AWAKE, value).apply()
+        }
+
+    /** 소프트 절전(암전) 진입 직전의 시스템 밝기(0..255). 미저장 시 -1 */
+    var savedBrightnessBeforeSleep: Int
+        get() = prefs.getInt(KEY_SAVED_BRIGHTNESS, -1)
+        set(value) {
+            prefs.edit().putInt(KEY_SAVED_BRIGHTNESS, value).apply()
         }
 
     val kioskExemptPackages: Set<String>

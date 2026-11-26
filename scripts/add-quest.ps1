@@ -86,6 +86,7 @@ $pkg = "com.questmdm.agent"
 & $adb -s $serial shell appops set $pkg SYSTEM_ALERT_WINDOW allow
 & $adb -s $serial shell appops set $pkg RUN_ANY_IN_BACKGROUND allow
 & $adb -s $serial shell appops set $pkg PROJECT_MEDIA allow
+& $adb -s $serial shell appops set $pkg WRITE_SETTINGS allow
 & $adb -s $serial shell dumpsys deviceidle whitelist +$pkg | Out-Null
 
 Write-Host "[4/4] 관제 서버 주소($serverUrl) 등록 및 무선 ADB 활성화 중..." -ForegroundColor Yellow
@@ -96,8 +97,8 @@ $prefsXml = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?><map><strin
 $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($prefsXml))
 & $adb -s $serial shell "run-as $pkg sh -c 'mkdir -p shared_prefs && echo $b64 | base64 -d > shared_prefs/questmdm_agent.xml'" 2>$null
 & $adb -s $serial shell input keyevent KEYCODE_WAKEUP
+& $adb -s $serial shell am broadcast -a com.questmdm.agent.action.PROVISION -n "$pkg/.receiver.BootReceiver" -f 0x00000020 --es serverUrl $serverUrl --es alias $alias --es serial $serial | Out-Null
 & $adb -s $serial shell am start -n "$pkg/.MainActivity" --es serverUrl $serverUrl --es alias $alias --es serial $serial | Out-Null
-& $adb -s $serial shell am broadcast -a android.intent.action.QUICKBOOT_POWERON -p $pkg | Out-Null
 & $adb -s $serial tcpip 5555
 
 Write-Host ""

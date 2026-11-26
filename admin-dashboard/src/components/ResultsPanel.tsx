@@ -7,10 +7,17 @@ const ACTION_LABEL: Record<string, string> = {
   SET_KIOSK: '앱 고정',
   SET_MIRROR: '화면 미리보기',
   SET_ALIAS: '이름 변경',
+  SET_VOLUME: '음량 조절',
+  SET_BRIGHTNESS: '화면 밝기 조절',
   LIST_APPS: '앱 목록 조회',
   CLEAR_MEMORY: '메모리 정리',
   WAKE_UP: '화면 깨우기',
+  SLEEP: '화면 재우기',
+  SET_KEEP_AWAKE: '슬립 방지 설정',
+  SET_ATTENTION: '교육생 집중 안내',
+  CLOSE_POPUPS: '팝업/메뉴 닫기',
   REBOOT_DEVICE: '재부팅',
+  SHUTDOWN_DEVICE: '기기 전원 종료',
 };
 
 const ROUTE_LABEL: Record<ExecutionRoute, string> = {

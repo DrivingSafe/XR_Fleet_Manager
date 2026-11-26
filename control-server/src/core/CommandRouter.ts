@@ -141,9 +141,9 @@ export class CommandRouter {
 
     try {
       this.log(`[router] ${dev.alias} ${action}: ADB fallback → ${shell}`);
-      // REBOOT 은 명령 직후 기기가 연결을 끊으므로 '연결 끊김'을 성공으로 본다
+      // REBOOT / SHUTDOWN 은 명령 직후 기기가 연결을 끊으므로 '연결 끊김'을 성공으로 본다
       const out = await this.adb.run({ serial: dev.serial, ip: dev.ip }, shell, {
-        expectDisconnect: action === 'REBOOT_DEVICE',
+        expectDisconnect: action === 'REBOOT_DEVICE' || action === 'SHUTDOWN_DEVICE',
       });
       const note =
         action === 'LAUNCH_APP' && params.enableKiosk !== undefined

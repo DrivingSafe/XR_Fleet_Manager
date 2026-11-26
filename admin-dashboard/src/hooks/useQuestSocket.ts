@@ -27,6 +27,7 @@ export interface ProvisionResult {
   serial?: string;
   alias?: string;
   serverUrl?: string;
+  deviceWifiIp?: string;
   message: string;
 }
 
@@ -45,7 +46,7 @@ export interface QuestSocket {
   error: string | null;
   sendCommand: (req: CommandRequest) => Promise<void>;
   fetchInstalledApps: (serial: string) => Promise<InstalledApp[]>;
-  provisionUsb: (alias?: string) => Promise<ProvisionResult>;
+  provisionUsb: (alias?: string, serial?: string) => Promise<ProvisionResult>;
   removeDevice: (serial: string) => Promise<void>;
   clearFrames: (serial?: string) => void;
   dismissResult: () => void;
@@ -159,12 +160,12 @@ export function useQuestSocket(): QuestSocket {
     }
   }, []);
 
-  const provisionUsb = useCallback(async (alias?: string): Promise<ProvisionResult> => {
+  const provisionUsb = useCallback(async (alias?: string, serial?: string): Promise<ProvisionResult> => {
     try {
       const res = await fetch(`${API_URL}/api/provision`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ alias }),
+        body: JSON.stringify({ alias, serial }),
       });
       return (await res.json()) as ProvisionResult;
     } catch (e) {

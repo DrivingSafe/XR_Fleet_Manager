@@ -15,7 +15,7 @@ import {
   warnReasons,
   wifiTone,
 } from '../lib/status';
-import FrameView from './FrameView';
+import FrameView, { type FrameViewMode } from './FrameView';
 import StatusChip from './StatusChip';
 
 interface Props {
@@ -24,6 +24,8 @@ interface Props {
   adbStatus: WirelessAdbStatus | null;
   adbByIp: Map<string, AdbWirelessDevice>;
   gridMirror: boolean;
+  frameMode?: FrameViewMode;
+  latestAgentVersion?: string;
   showDetails: boolean;
   selected: boolean;
   now: number;
@@ -39,6 +41,8 @@ export default memo(function DeviceCard({
   adbStatus,
   adbByIp,
   gridMirror,
+  frameMode = 'crop',
+  latestAgentVersion,
   showDetails,
   selected,
   now,
@@ -101,8 +105,19 @@ export default memo(function DeviceCard({
               </button>
             )}
           </div>
-          <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
-            {d.serial} · {d.ip}
+          <div className="mt-0.5 flex items-center gap-1.5 truncate font-mono text-[11px] text-slate-500">
+            <span className="truncate">
+              {d.serial} · {d.ip}
+            </span>
+            <span
+              className={`shrink-0 rounded px-1 py-px font-sans text-[10px] font-medium ${
+                d.agentConnected && latestAgentVersion && d.agentVersion !== latestAgentVersion
+                  ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/35'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              {d.agentVersion ? `v${d.agentVersion}` : '구버전'}
+            </span>
           </div>
         </div>
         <span
@@ -186,9 +201,10 @@ export default memo(function DeviceCard({
               </div>
             </div>
             <div>
-              <div className="text-[10px] text-slate-500">볼륨 · 화면</div>
+              <div className="text-[10px] text-slate-500">볼륨 · 밝기 · 화면</div>
               <div className="font-semibold tabular-nums text-slate-200">
-                {d.volumePct !== undefined && d.volumePct >= 0 ? (d.volumePct === 0 ? '🔇0%' : `🔊${d.volumePct}%`) : '—'}{' '}
+                {d.volumePct !== undefined && d.volumePct >= 0 ? (d.volumePct === 0 ? '🔇0%' : `🔊${d.volumePct}%`) : '—'}
+                {d.brightnessPct !== undefined && d.brightnessPct >= 0 ? ` · ☀${d.brightnessPct}%` : ''}{' '}
                 <span className={d.screenOn === false ? 'text-slate-500' : 'text-emerald-300'}>
                   {d.screenOn === undefined ? '' : d.screenOn ? '· 켜짐' : '· 슬립'}
                 </span>
@@ -211,7 +227,7 @@ export default memo(function DeviceCard({
           title={online ? '클릭하여 확대 보기' : undefined}
         >
           {online && frame ? (
-            <FrameView frame={frame} alt={`${d.alias} 미리보기`} />
+            <FrameView frame={frame} alt={`${d.alias} 미리보기`} mode={frameMode} />
           ) : (
             <div className="grid h-full place-items-center px-2 text-center text-[11px] text-slate-500">
               {online ? '화면 수신 대기…' : link.label}

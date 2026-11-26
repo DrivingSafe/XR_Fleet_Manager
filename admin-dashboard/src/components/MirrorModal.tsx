@@ -1,23 +1,44 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { CommandRequest, DeviceSnapshot } from '@protocol';
 import type { FrameStore } from '../hooks/frameStore';
-import FrameView from './FrameView';
+import FrameView, { type FrameViewMode } from './FrameView';
 
 interface Props {
   device: DeviceSnapshot;
   frameStore: FrameStore;
+  initialFrameMode?: FrameViewMode;
   busy: boolean;
   onSend: (req: Omit<CommandRequest, 'target'>) => void;
   onClose: () => void;
 }
 
-export default function MirrorModal({ device: d, frameStore, busy, onSend, onClose }: Props) {
+const MODE_LABEL: Record<FrameViewMode, string> = {
+  crop: '중앙 크롭',
+  blend: '양안 합성',
+  mono: '단안',
+  sbs: '양안',
+};
+
+export default function MirrorModal({
+  device: d,
+  frameStore,
+  initialFrameMode = 'crop',
+  busy,
+  onSend,
+  onClose,
+}: Props) {
   const frame = useSyncExternalStore(
     (cb) => frameStore.subscribeDevice(d.serial, cb),
     () => frameStore.get(d.serial),
   );
   const [scene, setScene] = useState('0');
+  const [volumePct, setVolumePct] = useState(d.volumePct !== undefined && d.volumePct >= 0 ? d.volumePct : 50);
+  const [brightnessPct, setBrightnessPct] = useState(
+    d.brightnessPct !== undefined && d.brightnessPct >= 0 ? d.brightnessPct : 80,
+  );
   const [waitedSec, setWaitedSec] = useState(0);
+  const [frameMode, setFrameMode] = useState<FrameViewMode>(initialFrameMode);
+  const [blendShift, setBlendShift] = useState(4);
   const pkg = d.foregroundPackage;
 
   useEffect(() => {
@@ -37,7 +58,7 @@ export default function MirrorModal({ device: d, frameStore, busy, onSend, onClo
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -48,24 +69,57 @@ export default function MirrorModal({ device: d, frameStore, busy, onSend, onClo
           <div>
             <div className="flex items-center gap-2">
               <span className={`h-2.5 w-2.5 rounded-full ${d.status === 'ONLINE' ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-              <h2 className="text-base font-semibold text-slate-50">{d.alias} · 실시간 화면 (전체 시야)</h2>
+              <h2 className="text-base font-semibold text-slate-50">
+                {d.alias} · 실시간 화면 ({MODE_LABEL[frameMode]})
+              </h2>
             </div>
             <div className="mt-0.5 font-mono text-xs text-slate-400">
               {d.serial} · {pkg || '포그라운드 없음'} · 배터리 {d.battery >= 0 ? `${d.battery}%` : '—'}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
-          >
-            ✕ 닫기
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex rounded-lg bg-slate-950 p-0.5 ring-1 ring-slate-800">
+              {(['crop', 'blend', 'mono', 'sbs'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setFrameMode(m)}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                    frameMode === m ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {MODE_LABEL[m]}
+                </button>
+              ))}
+            </div>
+            {frameMode === 'blend' && (
+              <label className="flex items-center gap-1.5 rounded-lg bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 ring-1 ring-slate-800">
+                <span>정렬</span>
+                <input
+                  type="range"
+                  min={-10}
+                  max={15}
+                  step={1}
+                  value={blendShift}
+                  onChange={(e) => setBlendShift(Number(e.target.value))}
+                  className="h-1 w-16 accent-sky-400"
+                />
+                <span className="w-7 text-right tabular-nums">{blendShift}%</span>
+              </label>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
+            >
+              ✕ 닫기
+            </button>
+          </div>
         </div>
 
         <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-slate-950 ring-1 ring-slate-800">
           {d.status === 'ONLINE' && frame ? (
-            <FrameView frame={frame} alt={`${d.alias} 화면`} />
+            <FrameView frame={frame} alt={`${d.alias} 화면`} mode={frameMode} blendShiftPct={blendShift} />
           ) : (
             <div className="grid h-full place-items-center px-6 text-center text-sm text-slate-400">
               {d.status !== 'ONLINE' ? (
@@ -121,12 +175,65 @@ export default function MirrorModal({ device: d, frameStore, busy, onSend, onClo
           </button>
           <button
             type="button"
+            disabled={busy}
+            onClick={() => onSend({ action: 'SLEEP', params: {} })}
+            className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+          >
+            🌙 재우기
+          </button>
+          <button
+            type="button"
             disabled={busy || !pkg}
             onClick={() => onSend({ action: 'STOP_APP', params: pkg ? { packageName: pkg } : {} })}
             className="rounded-lg bg-rose-600/90 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
           >
             ■ 앱 종료
           </button>
+          <span className="mx-1 h-5 w-px bg-slate-800" />
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="text-slate-400">🔊</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={volumePct}
+              onChange={(e) => setVolumePct(Number(e.target.value))}
+              className="h-1.5 w-20 accent-sky-400"
+              aria-label="기기 음량"
+            />
+            <span className="w-8 text-right tabular-nums text-slate-200">{volumePct}%</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onSend({ action: 'SET_VOLUME', params: { volumePct } })}
+              className="rounded-md bg-slate-700 px-2 py-1 text-[11px] font-medium text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+            >
+              적용
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="text-slate-400">☀</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={brightnessPct}
+              onChange={(e) => setBrightnessPct(Number(e.target.value))}
+              className="h-1.5 w-20 accent-amber-400"
+              aria-label="기기 밝기"
+            />
+            <span className="w-8 text-right tabular-nums text-slate-200">{brightnessPct}%</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onSend({ action: 'SET_BRIGHTNESS', params: { brightnessPct } })}
+              className="rounded-md bg-slate-700 px-2 py-1 text-[11px] font-medium text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+            >
+              적용
+            </button>
+          </div>
         </div>
       </div>
     </div>

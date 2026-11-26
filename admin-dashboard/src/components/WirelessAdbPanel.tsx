@@ -88,15 +88,15 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
   );
 
   return (
-    <section className="rounded-xl bg-slate-900/80 p-4 ring-1 ring-slate-700/60">
+    <section className="rounded-xl bg-slate-900/80 px-3 py-1.5 ring-1 ring-slate-700/60">
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="flex items-center gap-2 text-sm font-semibold text-slate-100 hover:text-sky-300"
+          className="flex items-center gap-1.5 text-xs font-semibold text-slate-100 hover:text-sky-300"
         >
           <span>{open ? '▾' : '▸'}</span>
-          <span>무선 ADB · scrcpy 미리보기 관리</span>
+          <span>무선 ADB · scrcpy</span>
         </button>
         {status && (
           <div className="flex items-center gap-1.5">

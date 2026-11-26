@@ -202,6 +202,9 @@ export class AdbMirrorManager {
         { stdio: ['pipe', 'pipe', 'ignore'] },
       );
       state.procs.push(adbProc, ffProc);
+      adbProc.stdout.on('error', () => {});
+      ffProc.stdin.on('error', () => {});
+      ffProc.stdout.on('error', () => {});
       adbProc.stdout.pipe(ffProc.stdin);
 
       let buf = Buffer.alloc(0);

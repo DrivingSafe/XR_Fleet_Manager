@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import cors from 'cors';
@@ -79,23 +80,34 @@ registry.onUpdate((device) => {
   pushToDashboards({ type: 'DEVICE_UPDATE', device });
 });
 
+let dashboardStopTimer: NodeJS.Timeout | null = null;
+
 wss.on('connection', (ws, req) => {
   const isDashboard = (req.url ?? '').startsWith('/dashboard');
   alive.set(ws, true);
   ws.on('pong', () => alive.set(ws, true));
 
   if (isDashboard) {
+    if (dashboardStopTimer) {
+      clearTimeout(dashboardStopTimer);
+      dashboardStopTimer = null;
+    }
     dashboards.add(ws);
     log(`[ws] dashboard connected (${dashboards.size})`);
     ws.send(JSON.stringify({ type: 'SNAPSHOT', devices: registry.list() } satisfies DashboardMessage));
     const onDashboardGone = () => {
       if (!dashboards.delete(ws)) return;
-      if (dashboards.size === 0) {
-        adbMirror.stopAll();
-        if (registry.list().some((d) => d.agentConnected)) {
-          log('[ws] last dashboard disconnected; stopping mirror on active devices');
-          void router.dispatch({ target: 'ALL', action: 'SET_MIRROR', params: { enabled: false } });
-        }
+      if (dashboards.size === 0 && !dashboardStopTimer) {
+        // 새로고침(F5) 등 일시적 재접속 동안은 미러링을 끊지 않고 3.5초 유예한다
+        dashboardStopTimer = setTimeout(() => {
+          dashboardStopTimer = null;
+          if (dashboards.size > 0) return;
+          adbMirror.stopAll();
+          if (registry.list().some((d) => d.agentConnected)) {
+            log('[ws] last dashboard disconnected; stopping mirror on active devices');
+            void router.dispatch({ target: 'ALL', action: 'SET_MIRROR', params: { enabled: false } });
+          }
+        }, 3_500);
       }
     };
     ws.on('close', onDashboardGone);
@@ -113,6 +125,7 @@ wss.on('connection', (ws, req) => {
     if (msg.type === 'TELEMETRY') {
       registry.upsertTelemetry(msg, ws);
     } else if (msg.type === 'FRAME') {
+      adbMirror.stop(msg.serial);
       if (dashboards.size > 0) {
         pushFrameToDashboards({
           type: 'DEVICE_FRAME',
@@ -150,6 +163,19 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '32kb' }));
 
+function readLatestAgentVersion(): string {
+  try {
+    const gradle = fs.readFileSync(path.resolve(__dirname, '../../quest-agent/app/build.gradle.kts'), 'utf8');
+    const m = gradle.match(/versionName\s*=\s*"([^"]+)"/);
+    if (m?.[1]) return m[1];
+  } catch {
+    /* ignore */
+  }
+  return '1.1.0';
+}
+
+const LATEST_AGENT_VERSION = readLatestAgentVersion();
+
 app.get('/api/health', (_req, res) => {
   const devices = registry.list();
   res.json({
@@ -157,6 +183,7 @@ app.get('/api/health', (_req, res) => {
     devices: devices.length,
     online: devices.filter((d) => d.status === 'ONLINE').length,
     dashboards: dashboards.size,
+    latestAgentVersion: LATEST_AGENT_VERSION,
   });
 });
 
@@ -184,12 +211,14 @@ app.delete('/api/devices/:serial', (req, res) => {
  */
 app.post('/api/provision', async (req, res) => {
   const alias = typeof req.body?.alias === 'string' ? req.body.alias : undefined;
-  log(`[api] provision USB Quest (alias=${alias ?? 'auto'})`);
+  const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
+  log(`[api] provision USB Quest (serial=${serial ?? 'auto'}, alias=${alias ?? 'auto'})`);
   const result = await provisionUsbQuest(
     WS_PORT,
     alias,
-    (serial) => registry.get(serial)?.agentConnected === true,
+    (s) => registry.get(s)?.agentConnected === true,
     profiles,
+    serial,
   );
   res.status(result.ok ? 200 : 400).json(result);
 });
@@ -253,6 +282,18 @@ app.post('/api/commands', async (req, res) => {
     adbMirror.syncDevices(targets, false);
   }
   const results = await router.dispatch(body);
+  // Quest 3 의 하드웨어 근접 센서도 무선 ADB 가 열려 있을 때 보조로 동기화 (실패해도 명령 결과에는 영향 없음)
+  if (body.action === 'WAKE_UP' || body.action === 'SET_KEEP_AWAKE') {
+    const shell =
+      body.action === 'SET_KEEP_AWAKE' && body.params?.enabled === false
+        ? 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000'
+        : 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000';
+    for (const d of targets) {
+      if (d.deviceType === 'QUEST' && d.ip && d.ip !== '0.0.0.0') {
+        void adb.run({ serial: d.serial, ip: d.ip }, shell).catch(() => {});
+      }
+    }
+  }
   if (body.action === 'SET_MIRROR' && body.params?.enabled === true) {
     const succeeded = new Set(results.filter((r) => r.route === 'AGENT' && r.success).map((r) => r.serial));
     for (const s of succeeded) adbMirror.stop(s);

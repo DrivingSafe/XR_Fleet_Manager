@@ -10,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -20,9 +22,16 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
+import android.provider.Settings
 import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -103,8 +112,15 @@ class AgentForegroundService :
     private lateinit var powerManager: PowerManager
     private lateinit var activityManager: ActivityManager
     private lateinit var audioManager: AudioManager
+    private lateinit var windowManager: WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var attentionOverlay: View? = null
+    private var keepAwakeAnchor: View? = null
+    private var sleepOverlay: View? = null
+    @Volatile private var softSleeping = false
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var keepAwakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -153,9 +169,11 @@ class AgentForegroundService :
         powerManager = getSystemService(PowerManager::class.java)
         activityManager = getSystemService(ActivityManager::class.java)
         audioManager = getSystemService(AudioManager::class.java)
+        windowManager = getSystemService(WindowManager::class.java)
 
         startInForeground()
         acquireLocks()
+        syncPowerState()
 
         workerThread = HandlerThread("questmdm-agent").apply { start() }
         worker = Handler(workerThread.looper)
@@ -190,6 +208,8 @@ class AgentForegroundService :
     override fun onDestroy() {
         Log.w(TAG, "Agent service destroyed")
         worker.removeCallbacksAndMessages(null)
+        hideAttentionOverlay()
+        clearPowerOverlays()
         screenCapture.release()
         kiosk.stop()
         sdkServer.stop()
@@ -252,8 +272,10 @@ class AgentForegroundService :
     }
 
     private fun releaseLocks() {
+        runCatching { keepAwakeLock?.takeIf { it.isHeld }?.release() }
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        keepAwakeLock = null
         wakeLock = null
         wifiLock = null
     }
@@ -399,6 +421,14 @@ class AgentForegroundService :
         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         val volumePct = if (maxVol > 0) (curVol * 100 / maxVol) else -1
+        val rawBrightness = runCatching {
+            Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, -1)
+        }.getOrDefault(-1)
+        val brightnessPct = if (rawBrightness in 0..255) (rawBrightness * 100 / 255) else -1
+
+        val agentVersion = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
+        }.getOrDefault("unknown")
 
         return Protocol.telemetry(
             serial = config.serial,
@@ -408,15 +438,17 @@ class AgentForegroundService :
             isCharging = isCharging,
             temperature = tempTenths / 10.0,
             wifiRssi = currentRssi(),
-            screenOn = powerManager.isInteractive,
+            screenOn = powerManager.isInteractive && !softSleeping,
             ramUsedPct = ramUsedPct,
             storageFreeGb = storageFreeGb,
             wifiLinkMbps = wifiLinkMbps,
             wifiFreqMhz = wifiFreqMhz,
             volumePct = volumePct,
+            brightnessPct = brightnessPct,
             manufacturer = Build.MANUFACTURER ?: "",
             model = Build.MODEL ?: "",
             deviceType = config.deviceType,
+            agentVersion = agentVersion,
             foregroundPackage = kiosk.currentForeground ?: "",
             kioskLocked = kiosk.isLocked,
             sdkConnected = sdkServer.isConnected,
@@ -488,11 +520,20 @@ class AgentForegroundService :
                 Protocol.Action.SET_KIOSK -> reply(doSetKiosk(params))
                 Protocol.Action.SET_MIRROR -> doSetMirror(params, reply)
                 Protocol.Action.SET_ALIAS -> reply(doSetAlias(params))
+                Protocol.Action.SET_VOLUME -> reply(doSetVolume(params))
+                Protocol.Action.SET_BRIGHTNESS -> reply(doSetBrightness(params))
                 Protocol.Action.LIST_APPS -> reply(doListApps())
                 Protocol.Action.CLEAR_MEMORY -> reply(doClearMemory())
                 Protocol.Action.WAKE_UP -> reply(doWakeUp())
+                Protocol.Action.SLEEP -> reply(doSleep())
+                Protocol.Action.SET_KEEP_AWAKE -> reply(doSetKeepAwake(params))
+                Protocol.Action.SET_ATTENTION -> reply(doSetAttention(params))
+                Protocol.Action.CLOSE_POPUPS ->
+                    reply(CommandResult.unsupported("closing system popups requires ADB privilege; use ADB fallback"))
                 Protocol.Action.REBOOT_DEVICE ->
                     reply(CommandResult.unsupported("reboot requires system privilege; use ADB fallback"))
+                Protocol.Action.SHUTDOWN_DEVICE ->
+                    reply(CommandResult.unsupported("shutdown requires system privilege; use ADB fallback"))
                 else -> reply(CommandResult.failed("unknown action: $action"))
             }
         } catch (e: Exception) {
@@ -596,6 +637,39 @@ class AgentForegroundService :
         return CommandResult.success("alias updated to $next")
     }
 
+    /** SET_VOLUME: 미디어 볼륨(STREAM_MUSIC) 0~100% 설정 */
+    private fun doSetVolume(params: JSONObject): CommandResult {
+        val pct = params.intOrNull("volumePct")?.coerceIn(0, 100)
+            ?: return CommandResult.failed("volumePct (0..100) required")
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (maxVol <= 0) return CommandResult.failed("audio stream unavailable")
+        val target = Math.round((pct / 100.0) * maxVol).toInt().coerceIn(0, maxVol)
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        return CommandResult.success("volume set to ${pct}% ($target/$maxVol)")
+    }
+
+    /** SET_BRIGHTNESS: 화면 밝기 0~100% 설정 (WRITE_SETTINGS 미부여 시 FAILED → ADB 폴백) */
+    private fun doSetBrightness(params: JSONObject): CommandResult {
+        val pct = params.intOrNull("brightnessPct")?.coerceIn(0, 100)
+            ?: return CommandResult.failed("brightnessPct (0..100) required")
+        if (!Settings.System.canWrite(this)) {
+            return CommandResult.failed("WRITE_SETTINGS not granted; fallback required")
+        }
+        val raw = Math.round((pct / 100.0) * 255).toInt().coerceIn(0, 255)
+        Settings.System.putInt(
+            contentResolver,
+            Settings.System.SCREEN_BRIGHTNESS_MODE,
+            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+        )
+        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, raw)
+        if (pct > 0 && softSleeping) {
+            softSleeping = false
+            config.savedBrightnessBeforeSleep = -1
+            syncPowerState()
+        }
+        return CommandResult.success("brightness set to ${pct}% ($raw/255)")
+    }
+
     /** LIST_APPS: 실행 가능한 앱(LAUNCHER + VR) 목록을 JSON 배열로 반환 */
     private fun doListApps(): CommandResult {
         val pm = packageManager
@@ -696,12 +770,145 @@ class AgentForegroundService :
         }, 2_400L)
     }
 
+    /** SET_ATTENTION: 교육생 화면에 전체 안내/일시정지 오버레이 표시 또는 해제 */
+    private fun doSetAttention(params: JSONObject): CommandResult {
+        val enabled = params.booleanOrNull("enabled")
+            ?: return CommandResult.failed("enabled (boolean) required")
+        if (!enabled) {
+            hideAttentionOverlay()
+            return CommandResult.success("attention overlay hidden")
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            return CommandResult.failed("SYSTEM_ALERT_WINDOW permission not granted")
+        }
+        val msg = params.stringOrNull("message")?.takeIf { it.isNotBlank() }
+            ?: "잠시 대기해 주세요\n강사의 안내를 따라주세요"
+        showAttentionOverlay(msg)
+        return CommandResult.success("attention overlay shown")
+    }
+
+    private fun showAttentionOverlay(message: String) {
+        mainHandler.post {
+            hideAttentionOverlayImmediate()
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setBackgroundColor(Color.argb(230, 8, 18, 36))
+                setPadding(64, 64, 64, 64)
+                val title = TextView(context).apply {
+                    text = "⏸ 교육 일시정지"
+                    setTextColor(Color.rgb(56, 189, 248))
+                    textSize = 22f
+                    gravity = Gravity.CENTER
+                }
+                val body = TextView(context).apply {
+                    text = message
+                    setTextColor(Color.WHITE)
+                    textSize = 26f
+                    gravity = Gravity.CENTER
+                    setPadding(0, 24, 0, 0)
+                }
+                addView(title)
+                addView(body)
+            }
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                PixelFormat.TRANSLUCENT,
+            )
+            runCatching {
+                windowManager.addView(container, lp)
+                attentionOverlay = container
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to show attention overlay: ${e.message}")
+            }
+        }
+    }
+
+    private fun hideAttentionOverlay() {
+        mainHandler.post { hideAttentionOverlayImmediate() }
+    }
+
+    private fun hideAttentionOverlayImmediate() {
+        val v = attentionOverlay ?: return
+        attentionOverlay = null
+        runCatching { windowManager.removeView(v) }
+    }
+
     /**
-     * WAKE_UP: 화면 깨우기 (best-effort).
-     * Quest 는 근접 센서가 '미착용' 이면 디스플레이를 다시 끌 수 있다 → 서버는 필요 시 ADB KEYCODE_WAKEUP 병행.
+     * SLEEP: OS 깊은 슬립 대신 화면 백라이트 최저 + 검정 오버레이로 절전 대기.
+     * Quest 3S 에서 OS 슬립 복귀 시 센서 확인 팝업이 뜨는 현상을 방지한다.
+     */
+    private fun doSleep(): CommandResult {
+        if (!Settings.canDrawOverlays(this)) {
+            return CommandResult.unsupported("SYSTEM_ALERT_WINDOW not granted; fallback required")
+        }
+        if (!softSleeping && Settings.System.canWrite(this)) {
+            val cur = runCatching {
+                Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, -1)
+            }.getOrDefault(-1)
+            if (cur in 15..255) {
+                config.savedBrightnessBeforeSleep = cur
+            }
+        }
+        softSleeping = true
+        if (Settings.System.canWrite(this)) {
+            Settings.System.putInt(
+                contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+            )
+            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 0)
+        }
+        syncPowerState()
+        return CommandResult.success("소프트 절전(암전) 전환 완료")
+    }
+
+    /** SET_KEEP_AWAKE: 상시 화면 유지 ON/OFF */
+    private fun doSetKeepAwake(params: JSONObject): CommandResult {
+        val enabled = params.booleanOrNull("enabled") ?: true
+        config.keepAwake = enabled
+        if (!enabled) {
+            softSleeping = false
+        }
+        syncPowerState()
+        return CommandResult.success(if (enabled) "슬립 방지 켜짐 (Agent 상시 화면 유지)" else "슬립 방지 해제됨")
+    }
+
+    /**
+     * WAKE_UP: 소프트 절전 해제 및 화면 깨우기.
+     * 이미 OS 가 깨어 있는 상태(소프트 절전 포함)라면 오버레이 제거 + 밝기 복원만으로 즉시 완료하고,
+     * OS 깊은 슬립 상태였다면 무선 ADB 폴백을 함께 실행한다.
      */
     @Suppress("DEPRECATION")
     private fun doWakeUp(): CommandResult {
+        val wasInteractive = powerManager.isInteractive
+        softSleeping = false
+        if (Settings.System.canWrite(this)) {
+            val cur = runCatching {
+                Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, -1)
+            }.getOrDefault(-1)
+            val saved = config.savedBrightnessBeforeSleep
+            val restoreRaw = when {
+                saved in 15..255 -> saved
+                cur in 0..14 -> 180
+                else -> -1
+            }
+            if (restoreRaw >= 0) {
+                Settings.System.putInt(
+                    contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+                )
+                Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, restoreRaw)
+            }
+        }
+        config.savedBrightnessBeforeSleep = -1
+        syncPowerState()
+
         val wl = powerManager.newWakeLock(
             PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
                 PowerManager.ACQUIRE_CAUSES_WAKEUP or
@@ -709,7 +916,92 @@ class AgentForegroundService :
             "QuestMdm:WakeUp",
         )
         wl.acquire(5_000L)
-        return CommandResult.success("wake requested (interactive=${powerManager.isInteractive})")
+
+        return if (wasInteractive) {
+            CommandResult.success("화면 깨우기 완료 (암전 해제)")
+        } else {
+            CommandResult.unsupported("OS 슬립 상태 — 무선 ADB 깨우기 폴백 실행")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("WakelockTimeout")
+    private fun syncPowerState() {
+        val needLock = config.keepAwake || softSleeping
+        if (needLock) {
+            if (keepAwakeLock == null) {
+                keepAwakeLock = powerManager.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "QuestMdm:KeepAwake").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } else {
+            runCatching { keepAwakeLock?.takeIf { it.isHeld }?.release() }
+            keepAwakeLock = null
+        }
+
+        mainHandler.post {
+            if (!Settings.canDrawOverlays(this)) return@post
+            if (softSleeping) {
+                removeViewSafe(keepAwakeAnchor)
+                keepAwakeAnchor = null
+                if (sleepOverlay == null) {
+                    val v = View(this).apply { setBackgroundColor(Color.BLACK) }
+                    val lp = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                        PixelFormat.OPAQUE,
+                    ).apply {
+                        screenBrightness = 0.0f
+                    }
+                    runCatching {
+                        windowManager.addView(v, lp)
+                        sleepOverlay = v
+                    }
+                }
+            } else {
+                removeViewSafe(sleepOverlay)
+                sleepOverlay = null
+                if (config.keepAwake) {
+                    if (keepAwakeAnchor == null) {
+                        val v = View(this).apply { setBackgroundColor(Color.TRANSPARENT) }
+                        val lp = WindowManager.LayoutParams(
+                            1,
+                            1,
+                            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                            PixelFormat.TRANSLUCENT,
+                        )
+                        runCatching {
+                            windowManager.addView(v, lp)
+                            keepAwakeAnchor = v
+                        }
+                    }
+                } else {
+                    removeViewSafe(keepAwakeAnchor)
+                    keepAwakeAnchor = null
+                }
+            }
+        }
+    }
+
+    private fun clearPowerOverlays() {
+        mainHandler.post {
+            removeViewSafe(sleepOverlay)
+            sleepOverlay = null
+            removeViewSafe(keepAwakeAnchor)
+            keepAwakeAnchor = null
+        }
+    }
+
+    private fun removeViewSafe(v: View?) {
+        if (v != null) runCatching { windowManager.removeView(v) }
     }
 
     // ═══════════════════════════════════════════ Listeners

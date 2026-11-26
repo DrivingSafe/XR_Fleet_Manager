@@ -62,12 +62,16 @@ export interface DeviceInfo {
   wifiFreqMhz?: number;
   /** 미디어 볼륨 (%) */
   volumePct?: number;
+  /** 화면 밝기 (%) */
+  brightnessPct?: number;
   /** 제조사 (Build.MANUFACTURER) */
   manufacturer?: string;
   /** 모델명 (Build.MODEL) */
   model?: string;
   /** 프로비저닝으로 명시 지정된 기기 종류 */
   deviceType?: string;
+  /** 설치된 Agent 앱 버전 (예: 1.1.0) */
+  agentVersion?: string;
 }
 
 export interface AppState {
@@ -97,10 +101,17 @@ export const COMMAND_ACTIONS = [
   'SET_KIOSK',
   'SET_MIRROR',
   'SET_ALIAS',
+  'SET_VOLUME',
+  'SET_BRIGHTNESS',
   'LIST_APPS',
   'CLEAR_MEMORY',
   'WAKE_UP',
+  'SLEEP',
+  'SET_KEEP_AWAKE',
+  'SET_ATTENTION',
+  'CLOSE_POPUPS',
   'REBOOT_DEVICE',
+  'SHUTDOWN_DEVICE',
 ] as const;
 
 export type CommandAction = (typeof COMMAND_ACTIONS)[number];
@@ -132,6 +143,14 @@ export interface CommandParams {
   quality?: number;
   /** SET_ALIAS: 기기 별칭 변경 */
   alias?: string;
+  /** SET_VOLUME: 미디어 볼륨 0~100 (%) */
+  volumePct?: number;
+  /** SET_BRIGHTNESS: 화면 밝기 0~100 (%) */
+  brightnessPct?: number;
+  /** SET_ATTENTION: 강사 안내/일시정지 오버레이 문구 */
+  message?: string;
+  /** CLOSE_POPUPS: true 면 홈 화면으로 이동 */
+  goHome?: boolean;
 }
 
 export interface CommandMessage {
@@ -202,10 +221,17 @@ export const EXECUTION_MATRIX: Record<CommandAction, ExecutionPath> = {
   SET_KIOSK: 'AGENT_ONLY',
   SET_MIRROR: 'AGENT_ONLY',
   SET_ALIAS: 'AGENT_ONLY',
+  SET_VOLUME: 'AGENT_THEN_ADB',
+  SET_BRIGHTNESS: 'AGENT_THEN_ADB',
   LIST_APPS: 'AGENT_ONLY',
   CLEAR_MEMORY: 'AGENT_ONLY',
   WAKE_UP: 'AGENT_THEN_ADB',
+  SLEEP: 'AGENT_THEN_ADB',
+  SET_KEEP_AWAKE: 'AGENT_THEN_ADB',
+  SET_ATTENTION: 'AGENT_ONLY',
+  CLOSE_POPUPS: 'ADB_PREFERRED',
   REBOOT_DEVICE: 'ADB_PREFERRED',
+  SHUTDOWN_DEVICE: 'ADB_PREFERRED',
 };
 
 /** ADB 폴백 시 실행할 shell 명령 (Phase 2 AdbBackupExecutor 에서 사용) */
@@ -216,13 +242,38 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
       return pkg ? `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1` : null;
     case 'STOP_APP':
       return pkg ? `am force-stop ${pkg}` : null;
+    case 'SET_VOLUME': {
+      if (params.volumePct === undefined || !Number.isFinite(params.volumePct)) return null;
+      const clamped = Math.min(100, Math.max(0, params.volumePct));
+      const step = Math.round((clamped / 100) * 15);
+      return `cmd media_session volume --stream 3 --set ${step}`;
+    }
+    case 'SET_BRIGHTNESS': {
+      if (params.brightnessPct === undefined || !Number.isFinite(params.brightnessPct)) return null;
+      const clamped = Math.min(100, Math.max(0, params.brightnessPct));
+      const raw = Math.round((clamped / 100) * 255);
+      return `settings put system screen_brightness_mode 0 && settings put system screen_brightness ${raw}`;
+    }
     case 'WAKE_UP':
-      return 'input keyevent KEYCODE_WAKEUP';
+      return 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; input keyevent KEYCODE_WAKEUP';
+    case 'SLEEP':
+      return 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; input keyevent KEYCODE_SLEEP';
+    case 'SET_KEEP_AWAKE':
+      return params.enabled === false
+        ? 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000'
+        : 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000; input keyevent KEYCODE_WAKEUP';
+    case 'CLOSE_POPUPS':
+      return params.goHome
+        ? 'am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1; input keyevent KEYCODE_HOME'
+        : 'am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1; input keyevent KEYCODE_BACK';
     case 'REBOOT_DEVICE':
       return 'reboot';
+    case 'SHUTDOWN_DEVICE':
+      return 'reboot -p';
     case 'SET_KIOSK':
     case 'SET_MIRROR':
     case 'SET_ALIAS':
+    case 'SET_ATTENTION':
     case 'LIST_APPS':
     case 'CLEAR_MEMORY':
       return null; // Agent 전용 — ADB 대체 불가
@@ -262,9 +313,11 @@ export function isTelemetryMessage(v: unknown): v is TelemetryMessage {
     (d.wifiLinkMbps === undefined || isNum(d.wifiLinkMbps)) &&
     (d.wifiFreqMhz === undefined || isNum(d.wifiFreqMhz)) &&
     (d.volumePct === undefined || isNum(d.volumePct)) &&
+    (d.brightnessPct === undefined || isNum(d.brightnessPct)) &&
     (d.manufacturer === undefined || isStr(d.manufacturer)) &&
     (d.model === undefined || isStr(d.model)) &&
     (d.deviceType === undefined || isStr(d.deviceType)) &&
+    (d.agentVersion === undefined || isStr(d.agentVersion)) &&
     isObj(a) &&
     isStr(a.foregroundPackage) &&
     isBool(a.kioskLocked) &&
@@ -379,7 +432,9 @@ export interface DeviceSnapshot {
   wifiLinkMbps?: number;
   wifiFreqMhz?: number;
   volumePct?: number;
+  brightnessPct?: number;
   deviceType: string;
+  agentVersion?: string;
   manufacturer?: string;
   model?: string;
   foregroundPackage: string;

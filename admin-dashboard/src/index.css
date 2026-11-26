@@ -1,14 +1,113 @@
 @import 'tailwindcss';
 
-:root {
+@font-face {
+  font-family: 'HD';
+  src: url('/HD-Light OTF.otf') format('opentype');
+  font-weight: 300;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'HD';
+  src: url('/HD-Medium OTF.otf') format('opentype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'HD';
+  src: url('/HD-Medium OTF.otf') format('opentype');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'HD';
+  src: url('/HD-Bold OTF.otf') format('opentype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* 기본 테마: HD 네이비 (깊은 남색 + 시안 포인트) */
+:root,
+:root[data-theme='navy'] {
   color-scheme: dark;
+  --app-bg: radial-gradient(circle at 12% 0%, #102447 0%, #071021 55%, #050b18 100%);
+  --color-slate-950: #060f1f;
+  --color-slate-900: #0d1b34;
+  --color-slate-800: #16294b;
+  --color-slate-700: #233c66;
+  --color-slate-600: #365282;
+  --color-slate-500: #738bad;
+  --color-slate-400: #99aecb;
+  --color-slate-300: #c2d1e5;
+  --color-slate-200: #dce6f3;
+  --color-slate-100: #eef4fb;
+  --color-slate-50: #f8fbff;
+  --color-sky-500: #00a3e0;
+  --color-sky-400: #38bdf8;
+  --color-sky-300: #7dd3fc;
+}
+
+/* 클린 라이트 테마 (모든 안내문/배지 고대비 보장) */
+:root[data-theme='light'] {
+  color-scheme: light;
+  --app-bg: linear-gradient(180deg, #eef3f9 0%, #e4ebf5 100%);
+  --color-slate-950: #f8fafc;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #e2e8f0;
+  --color-slate-700: #cbd5e1;
+  --color-slate-600: #94a3b8;
+  --color-slate-500: #64748b;
+  --color-slate-400: #475569;
+  --color-slate-300: #334155;
+  --color-slate-200: #1e293b;
+  --color-slate-100: #0f172a;
+  --color-slate-50: #020617;
+  --color-sky-500: #0066b3;
+  --color-sky-400: #0284c7;
+  --color-sky-300: #0369a1;
+  --color-sky-200: #075985;
+  --color-sky-100: #0c4a6e;
+  --color-emerald-500: #059669;
+  --color-emerald-400: #059669;
+  --color-emerald-300: #047857;
+  --color-emerald-200: #065f46;
+  --color-emerald-100: #064e3b;
+  --color-amber-400: #d97706;
+  --color-amber-300: #b45309;
+  --color-amber-200: #92400e;
+  --color-amber-100: #78350f;
+  --color-rose-400: #e11d48;
+  --color-rose-300: #be123c;
+  --color-rose-200: #9f1239;
+  --color-rose-100: #881337;
+}
+
+/* 다크 슬레이트 테마 */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --app-bg: #0b1020;
+}
+
+html {
+  font-size: 17.5px;
 }
 
 body {
   margin: 0;
-  background: #0b1020;
-  color: #e2e8f0;
-  font-family: ui-sans-serif, system-ui, 'Segoe UI', 'Malgun Gothic', sans-serif;
+  min-height: 100vh;
+  background: var(--app-bg);
+  background-attachment: fixed;
+  color: var(--color-slate-100);
+  font-family: 'HD', ui-sans-serif, system-ui, 'Segoe UI', 'Malgun Gothic', sans-serif;
+  line-height: 1.5;
+  letter-spacing: -0.01em;
+  -webkit-font-smoothing: antialiased;
 }
 
 @keyframes pulse-ring {

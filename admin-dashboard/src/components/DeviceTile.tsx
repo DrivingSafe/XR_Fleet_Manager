@@ -11,12 +11,14 @@ import {
   warnReasons,
   wifiTone,
 } from '../lib/status';
-import FrameView from './FrameView';
+import FrameView, { type FrameViewMode } from './FrameView';
 
 interface Props {
   device: DeviceSnapshot;
   frameStore: FrameStore;
   gridMirror: boolean;
+  frameMode?: FrameViewMode;
+  latestAgentVersion?: string;
   selected: boolean;
   now: number;
   onToggle: (serial: string) => void;
@@ -27,6 +29,8 @@ export default memo(function DeviceTile({
   device: d,
   frameStore,
   gridMirror,
+  frameMode = 'crop',
+  latestAgentVersion,
   selected,
   now,
   onToggle,
@@ -78,7 +82,7 @@ export default memo(function DeviceTile({
         className={`relative aspect-video w-full bg-slate-950 ${online ? 'cursor-pointer' : ''}`}
       >
         {online && frame ? (
-          <FrameView frame={frame} alt={`${d.alias} 화면`} />
+          <FrameView frame={frame} alt={`${d.alias} 화면`} mode={frameMode} />
         ) : (
           <div className="grid h-full place-items-center px-3 text-center text-xs text-slate-500">
             {!online ? (
@@ -119,6 +123,18 @@ export default memo(function DeviceTile({
       >
         <span className={`h-2 w-2 shrink-0 rounded-full ${TONE[link.tone].dot}`} />
         <span className="min-w-0 flex-1 truncate font-semibold text-slate-100">{d.alias}</span>
+
+        {d.agentConnected && latestAgentVersion && d.agentVersion !== latestAgentVersion && (
+          <span
+            className="shrink-0 rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 ring-1 ring-amber-400/40"
+            title={`설치된 버전: ${d.agentVersion ?? '미보고(구버전)'} · 최신: v${latestAgentVersion}`}
+          >
+            업데이트
+          </span>
+        )}
+        {d.agentConnected && d.agentVersion && d.agentVersion === latestAgentVersion && (
+          <span className="shrink-0 text-[10px] text-slate-500">v{d.agentVersion}</span>
+        )}
 
         {online && commMs > 15_000 && (
           <span className={`shrink-0 text-[10px] tabular-nums ${TONE[commTone].text}`}>{agoText(commMs)}</span>

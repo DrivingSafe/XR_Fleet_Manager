@@ -138,14 +138,30 @@ class FakeQuest {
       case 'SET_ALIAS':
         if (!p.alias?.trim()) return ['FAILED', 'alias required'];
         return ['SUCCESS', `alias set to ${p.alias.trim()}`];
+      case 'SET_VOLUME':
+        if (p.volumePct === undefined) return ['FAILED', 'volumePct required'];
+        return ['SUCCESS', `volume set to ${p.volumePct}%`];
+      case 'SET_BRIGHTNESS':
+        if (p.brightnessPct === undefined) return ['FAILED', 'brightnessPct required'];
+        return ['SUCCESS', `brightness set to ${p.brightnessPct}%`];
       case 'LIST_APPS':
         return ['SUCCESS', JSON.stringify([{ packageName: GAME, label: 'VR Training' }])];
       case 'CLEAR_MEMORY':
         return ['SUCCESS', '메모리 정리 완료 (RAM 72% → 54%)'];
       case 'WAKE_UP':
         return ['SUCCESS', 'wake requested'];
+      case 'SLEEP':
+        return ['SUCCESS', 'sleep requested'];
+      case 'SET_KEEP_AWAKE':
+        return ['SUCCESS', p.enabled === false ? 'keep-awake disabled' : 'keep-awake enabled'];
+      case 'SET_ATTENTION':
+        return ['SUCCESS', p.enabled === false ? 'attention overlay hidden' : 'attention overlay shown'];
+      case 'CLOSE_POPUPS':
+        return ['SUCCESS', p.goHome ? 'sent HOME' : 'closed popups / BACK'];
       case 'REBOOT_DEVICE':
         return ['UNSUPPORTED', 'reboot requires system privilege; use ADB fallback'];
+      case 'SHUTDOWN_DEVICE':
+        return ['UNSUPPORTED', 'shutdown requires system privilege; use ADB fallback'];
     }
   }
 }

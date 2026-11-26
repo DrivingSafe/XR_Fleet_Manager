@@ -26,10 +26,17 @@ object Protocol {
         const val SET_KIOSK = "SET_KIOSK"
         const val SET_MIRROR = "SET_MIRROR"
         const val SET_ALIAS = "SET_ALIAS"
+        const val SET_VOLUME = "SET_VOLUME"
+        const val SET_BRIGHTNESS = "SET_BRIGHTNESS"
         const val LIST_APPS = "LIST_APPS"
         const val CLEAR_MEMORY = "CLEAR_MEMORY"
         const val WAKE_UP = "WAKE_UP"
+        const val SLEEP = "SLEEP"
+        const val SET_KEEP_AWAKE = "SET_KEEP_AWAKE"
+        const val SET_ATTENTION = "SET_ATTENTION"
+        const val CLOSE_POPUPS = "CLOSE_POPUPS"
         const val REBOOT_DEVICE = "REBOOT_DEVICE"
+        const val SHUTDOWN_DEVICE = "SHUTDOWN_DEVICE"
     }
 
     object AckStatus {
@@ -65,9 +72,11 @@ object Protocol {
         wifiLinkMbps: Int,
         wifiFreqMhz: Int,
         volumePct: Int,
+        brightnessPct: Int,
         manufacturer: String,
         model: String,
         deviceType: String?,
+        agentVersion: String,
         foregroundPackage: String,
         kioskLocked: Boolean,
         sdkConnected: Boolean,
@@ -86,8 +95,10 @@ object Protocol {
             .put("wifiLinkMbps", wifiLinkMbps)
             .put("wifiFreqMhz", wifiFreqMhz)
             .put("volumePct", volumePct)
+            .put("brightnessPct", brightnessPct)
             .put("manufacturer", manufacturer)
             .put("model", model)
+            .put("agentVersion", agentVersion)
         if (!deviceType.isNullOrBlank()) {
             deviceObj.put("deviceType", deviceType)
         }

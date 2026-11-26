@@ -3,6 +3,7 @@ import type { CommandRequest, DeviceSnapshot } from '@protocol';
 import BulkControlBar from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
 import DeviceTile from './components/DeviceTile';
+import type { FrameViewMode } from './components/FrameView';
 import GroupSection from './components/GroupSection';
 import KpiBar from './components/KpiBar';
 import MirrorModal from './components/MirrorModal';
@@ -16,12 +17,16 @@ import { isWarnDevice, linkState, warnReasons } from './lib/status';
 type FilterMode = 'all' | 'online' | 'offline' | 'warn';
 type SortMode = 'name' | 'attention' | 'battery';
 type ViewMode = 'screen' | 'detail';
+type ThemeMode = 'navy' | 'light' | 'dark';
 
 const GRID_MIRROR = { enabled: true, fps: 10, width: 480, height: 270, quality: 45 } as const;
 const INSPECT_MIRROR = { enabled: true, fps: 30, width: 1280, height: 720, quality: 55 } as const;
 
 const VIEW_KEY = 'questmdm.viewMode';
 const SORT_KEY = 'questmdm.sortMode';
+const THEME_KEY = 'questmdm.theme';
+const MIRROR_KEY = 'questmdm.gridMirror';
+const FRAME_MODE_KEY = 'questmdm.frameMode';
 
 function readStorage<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -73,20 +78,31 @@ export default function App() {
   const now = useNow();
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [gridMirror, setGridMirror] = useState(false);
+  const [gridMirror, setGridMirror] = useState<boolean>(
+    () => readStorage<'on' | 'off'>(MIRROR_KEY, ['on', 'off'], 'off') === 'on',
+  );
+  const autoResumedMirror = useRef(false);
   const [inspectSerial, setInspectSerial] = useState<string | null>(null);
   const [showAddGuide, setShowAddGuide] = useState(false);
   const [newAlias, setNewAlias] = useState('');
+  const [provisionSerial, setProvisionSerial] = useState('');
   const [provisioning, setProvisioning] = useState(false);
   const [provisionRes, setProvisionRes] = useState<ProvisionResult | null>(null);
   const [apps, setApps] = useState<InstalledApp[]>([]);
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
+  const [latestAgentVersion, setLatestAgentVersion] = useState<string>('');
   const [filter, setFilter] = useState<FilterMode>('all');
   const [sortMode, setSortMode] = useState<SortMode>(() =>
     readStorage<SortMode>(SORT_KEY, ['name', 'attention', 'battery'], 'name'),
   );
   const [viewMode, setViewMode] = useState<ViewMode>(() =>
     readStorage<ViewMode>(VIEW_KEY, ['screen', 'detail'], 'screen'),
+  );
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    readStorage<ThemeMode>(THEME_KEY, ['navy', 'light', 'dark'], 'navy'),
+  );
+  const [frameMode, setFrameMode] = useState<FrameViewMode>(() =>
+    readStorage<FrameViewMode>(FRAME_MODE_KEY, ['crop', 'blend', 'mono', 'sbs'], 'crop'),
   );
   const [showDetails, setShowDetails] = useState(false);
   const autoFetchedApps = useRef(false);
@@ -100,6 +116,31 @@ export default function App() {
     writeStorage(SORT_KEY, sortMode);
   }, [sortMode]);
 
+  useEffect(() => {
+    writeStorage(THEME_KEY, theme);
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    writeStorage(MIRROR_KEY, gridMirror ? 'on' : 'off');
+  }, [gridMirror]);
+
+  useEffect(() => {
+    writeStorage(FRAME_MODE_KEY, frameMode);
+  }, [frameMode]);
+
+  // 새로고침/재연결 시 화면 모니터링이 켜져 있었다면 자동으로 재개
+  useEffect(() => {
+    if (!connected) {
+      autoResumedMirror.current = false;
+      return;
+    }
+    if (!gridMirror || autoResumedMirror.current) return;
+    if (!devices.some((d) => d.agentConnected)) return;
+    autoResumedMirror.current = true;
+    void sendCommand({ target: 'ALL', action: 'SET_MIRROR', params: { ...GRID_MIRROR } });
+  }, [connected, gridMirror, devices, sendCommand]);
+
   // 목록에서 사라진 기기가 선택에 남지 않도록 정리
   useEffect(() => {
     setSelected((prev) => {
@@ -109,7 +150,7 @@ export default function App() {
     });
   }, [devices]);
 
-  // 프로파일 목록 1회 로드 (미지원/미검증 배지 및 그룹명 표시에 사용)
+  // 프로파일 목록 및 최신 Agent 버전 1회 로드
   useEffect(() => {
     if (!connected || fetchedProfiles.current) return;
     fetchedProfiles.current = true;
@@ -121,6 +162,14 @@ export default function App() {
       })
       .catch(() => {
         fetchedProfiles.current = false;
+      });
+    void fetch(`${API_URL}/api/health`)
+      .then((res) => (res.ok ? (res.json() as Promise<{ latestAgentVersion?: string }>) : null))
+      .then((data) => {
+        if (data?.latestAgentVersion) setLatestAgentVersion(data.latestAgentVersion);
+      })
+      .catch(() => {
+        /* ignore */
       });
   }, [connected]);
 
@@ -268,21 +317,128 @@ export default function App() {
 
   const groups = useMemo(() => groupDevices(visibleDevices, profiles), [visibleDevices, profiles]);
 
+  const usbDevices = adbStatus?.usbDevices ?? [];
+  const readyUsbDevices = useMemo(() => usbDevices.filter((u) => u.state === 'device'), [usbDevices]);
+  const unauthUsbDevices = useMemo(() => usbDevices.filter((u) => u.state !== 'device'), [usbDevices]);
+  const deviceMap = useMemo(() => new Map(devices.map((d) => [d.serial, d])), [devices]);
+  const actionableUsbDevices = useMemo(
+    () =>
+      readyUsbDevices.filter((u) => {
+        const ex = deviceMap.get(u.serial);
+        return !ex || !ex.agentConnected || (latestAgentVersion !== '' && ex.agentVersion !== latestAgentVersion);
+      }),
+    [readyUsbDevices, deviceMap, latestAgentVersion],
+  );
+  const usbSummary = useMemo(() => {
+    let needsRegister = 0;
+    let needsUpdate = 0;
+    for (const u of actionableUsbDevices) {
+      const existing = deviceMap.get(u.serial);
+      if (!existing || !existing.agentConnected) {
+        needsRegister++;
+      } else {
+        needsUpdate++;
+      }
+    }
+    return { needsRegister, needsUpdate };
+  }, [actionableUsbDevices, deviceMap]);
+
+  useEffect(() => {
+    const pool = actionableUsbDevices.length > 0 ? actionableUsbDevices : readyUsbDevices;
+    if (pool.length === 0) {
+      setProvisionSerial('');
+      return;
+    }
+    if (!provisionSerial || !pool.some((u) => u.serial === provisionSerial)) {
+      setProvisionSerial(pool[0].serial);
+    }
+  }, [actionableUsbDevices, readyUsbDevices, provisionSerial]);
+
+  const openProvisionModal = () => {
+    setProvisionRes(null);
+    setShowAddGuide(true);
+    void refreshAdb();
+  };
+
+  const runProvision = async (targetSerial?: string) => {
+    setProvisioning(true);
+    setProvisionRes(null);
+    try {
+      const res = await provisionUsb(newAlias, targetSerial || provisionSerial || undefined);
+      setProvisionRes(res);
+      if (res.ok) setNewAlias('');
+      await refreshAdb();
+    } finally {
+      setProvisioning(false);
+    }
+  };
+
+  const runProvisionAll = async () => {
+    const targets = actionableUsbDevices.length > 0 ? actionableUsbDevices : readyUsbDevices;
+    if (targets.length === 0) return;
+    setProvisioning(true);
+    setProvisionRes(null);
+    let okCount = 0;
+    const msgs: string[] = [];
+    try {
+      for (const u of targets) {
+        const res = await provisionUsb(undefined, u.serial);
+        if (res.ok) okCount++;
+        msgs.push(`${u.serial}: ${res.ok ? res.alias ?? '완료' : res.message}`);
+      }
+      setProvisionRes({
+        ok: okCount === targets.length,
+        message: `일괄 등록 결과 (${okCount}/${targets.length}대 성공) — ${msgs.join(' | ')}`,
+      });
+      await refreshAdb();
+    } finally {
+      setProvisioning(false);
+    }
+  };
+
   return (
-    <div className="mx-auto flex min-h-screen max-w-[1600px] flex-col gap-4 px-4 py-5 sm:px-6">
-      <header className="flex flex-wrap items-center gap-4">
-        <div>
-          <h1 className="text-lg font-semibold text-slate-50">XR Fleet 원격 관제</h1>
-          <div className="flex items-center gap-2 text-xs text-slate-400">
+    <div className="mx-auto flex min-h-screen max-w-[1600px] flex-col gap-2.5 px-4 py-3 sm:px-6">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl bg-slate-900/80 px-3.5 py-2 shadow-sm ring-1 ring-slate-800 backdrop-blur-sm">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <img
+            src={theme === 'light' ? '/CI_HD현대_753-198.png' : '/CI_HD현대_753-198_WH.png'}
+            alt="HD현대"
+            className="h-5 w-auto shrink-0 object-contain"
+          />
+          <span className="hidden h-4 w-px bg-slate-700/70 sm:block" />
+          <h1 className="text-sm font-bold tracking-tight text-slate-50 sm:text-base">XR Fleet 관제</h1>
+          <span className="inline-flex items-center gap-1 rounded-full bg-slate-950/70 px-2 py-0.5 text-[11px] font-medium text-slate-300 ring-1 ring-slate-800">
             <span className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-400' : 'animate-pulse bg-rose-500'}`} />
-            <span>{connected ? '관제 서버 연결됨' : '서버 연결 끊김 — 재연결 중…'}</span>
-            <button
-              type="button"
-              onClick={() => setShowAddGuide(true)}
-              className="ml-2 rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700"
+            {connected ? '연결됨' : '재연결…'}
+          </span>
+          {latestAgentVersion && (
+            <span
+              className="rounded-full bg-slate-950/70 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-800"
+              title="관제 서버가 보유한 최신 Agent APK 버전"
             >
-              ➕ 기기 추가 방법
-            </button>
+              v{latestAgentVersion}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={openProvisionModal}
+            className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 transition hover:bg-slate-700"
+          >
+            + USB 등록{usbDevices.length > 0 ? ` (${usbDevices.length})` : ''}
+          </button>
+          <div className="flex rounded-md bg-slate-950/70 p-0.5 ring-1 ring-slate-800">
+            {(['navy', 'light', 'dark'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setTheme(t)}
+                className={`rounded px-1.5 py-0.5 text-[11px] font-medium transition ${
+                  theme === t ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {t === 'navy' ? '네이비' : t === 'light' ? '라이트' : '다크'}
+              </button>
+            ))}
           </div>
         </div>
         <KpiBar
@@ -293,6 +449,55 @@ export default function App() {
           kiosk={stats.kiosk}
         />
       </header>
+
+      {(unauthUsbDevices.length > 0 || actionableUsbDevices.length > 0) && (
+        <section
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs ring-1 ${
+            unauthUsbDevices.length > 0 && readyUsbDevices.length === 0
+              ? 'bg-amber-400/15 text-slate-100 ring-amber-400/40'
+              : 'bg-sky-400/15 text-slate-100 ring-sky-400/40'
+          }`}
+        >
+          <div className="truncate font-medium">
+            {unauthUsbDevices.length > 0 && readyUsbDevices.length === 0 ? (
+              <span className="text-amber-300">
+                ⚠ USB 기기({unauthUsbDevices[0].serial}) 디버깅 승인 대기 — 헤드셋 내 [항상 허용]을 눌러주세요
+              </span>
+            ) : (
+              <span className="text-sky-300">
+                🔌 USB 대상 감지 ({actionableUsbDevices.length}대):{' '}
+                {actionableUsbDevices
+                  .map((u) => {
+                    const ex = deviceMap.get(u.serial);
+                    const tag = !ex
+                      ? '신규 등록'
+                      : !ex.agentConnected
+                        ? '재연결 필요'
+                        : `업데이트 → v${latestAgentVersion}`;
+                    return `${ex?.alias ?? u.model ?? 'XR'} (${tag})`;
+                  })
+                  .join(', ')}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void refreshAdb()}
+              className="rounded-md bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
+            >
+              새로고침
+            </button>
+            <button
+              type="button"
+              onClick={openProvisionModal}
+              className="rounded-md bg-sky-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-sky-400"
+            >
+              {usbSummary.needsUpdate > 0 && usbSummary.needsRegister === 0 ? '🔄 업데이트' : '🔌 바로 등록'}
+            </button>
+          </div>
+        </section>
+      )}
 
       <BulkControlBar
         targetLabel={targetLabel}
@@ -310,24 +515,24 @@ export default function App() {
 
       <WirelessAdbPanel apiUrl={API_URL} connected={connected} status={adbStatus} onRefresh={refreshAdb} />
 
-      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
         <div className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800">
           {(['all', 'online', 'offline', 'warn'] as const).map((f) => (
             <button
               key={f}
               type="button"
               onClick={() => setFilter(f)}
-              className={`rounded-md px-2.5 py-1 font-medium transition ${
+              className={`rounded-md px-2 py-0.5 font-medium transition ${
                 filter === f ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               {f === 'all'
-                ? `전체 (${stats.total})`
+                ? `전체(${stats.total})`
                 : f === 'online'
-                  ? `온라인 (${stats.online})`
+                  ? `온라인(${stats.online})`
                   : f === 'offline'
-                    ? `오프라인 (${stats.offline})`
-                    : `주의 (${stats.warn})`}
+                    ? `오프라인(${stats.offline})`
+                    : `주의(${stats.warn})`}
             </button>
           ))}
         </div>
@@ -338,11 +543,11 @@ export default function App() {
               key={s}
               type="button"
               onClick={() => setSortMode(s)}
-              className={`rounded-md px-2.5 py-1 font-medium transition ${
+              className={`rounded-md px-2 py-0.5 font-medium transition ${
                 sortMode === s ? 'bg-slate-700 text-slate-100' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {s === 'name' ? '이름순' : s === 'attention' ? '문제 먼저' : '배터리 낮은 순'}
+              {s === 'name' ? '이름순' : s === 'attention' ? '문제 먼저' : '배터리순'}
             </button>
           ))}
         </div>
@@ -353,11 +558,26 @@ export default function App() {
               key={v}
               type="button"
               onClick={() => setViewMode(v)}
-              className={`rounded-md px-2.5 py-1 font-medium transition ${
+              className={`rounded-md px-2 py-0.5 font-medium transition ${
                 viewMode === v ? 'bg-slate-700 text-sky-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {v === 'screen' ? '화면 중심' : '상세 카드'}
+              {v === 'screen' ? '화면' : '상세'}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800" title="실시간 화면 표시 방식 비교">
+          {(['crop', 'blend', 'mono', 'sbs'] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => setFrameMode(m)}
+              className={`rounded-md px-2 py-0.5 font-medium transition ${
+                frameMode === m ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {m === 'crop' ? '중앙 크롭' : m === 'blend' ? '양안 합성' : m === 'mono' ? '단안' : '양안'}
             </button>
           ))}
         </div>
@@ -365,39 +585,39 @@ export default function App() {
         {viewMode === 'detail' && (
           <button
             type="button"
-            className={`rounded-md px-2.5 py-1 ring-1 transition ${
+            className={`rounded-md px-2 py-0.5 ring-1 transition ${
               showDetails ? 'bg-slate-800 text-sky-300 ring-sky-400/50' : 'ring-slate-700 hover:text-slate-200'
             }`}
             onClick={() => setShowDetails((v) => !v)}
           >
-            {showDetails ? '상세 수치 숨기기' : '상세 수치 보기'}
+            {showDetails ? '수치 숨김' : '상세 수치'}
           </button>
         )}
 
-        <span className="mx-1 hidden h-4 w-px bg-slate-800 sm:block" />
-        <button
-          type="button"
-          className="rounded-md px-2 py-1 ring-1 ring-slate-700 hover:text-slate-200"
-          onClick={() => setSelected(new Set(visibleDevices.map((d) => d.serial)))}
-        >
-          전체 선택
-        </button>
-        <button
-          type="button"
-          className="rounded-md px-2 py-1 ring-1 ring-slate-700 hover:text-slate-200"
-          onClick={() => setSelected(new Set(devices.filter((d) => d.status === 'OFFLINE').map((d) => d.serial)))}
-        >
-          오프라인만 선택
-        </button>
-        <button
-          type="button"
-          className="rounded-md px-2 py-1 ring-1 ring-slate-700 hover:text-slate-200 disabled:opacity-40"
-          disabled={selected.size === 0}
-          onClick={() => setSelected(new Set())}
-        >
-          선택 해제
-        </button>
-        <span>카드를 눌러 개별 선택 · 선택이 없으면 전체에 적용됩니다</span>
+        <div className="ml-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            className="rounded-md px-2 py-0.5 ring-1 ring-slate-700 hover:text-slate-200"
+            onClick={() => setSelected(new Set(visibleDevices.map((d) => d.serial)))}
+          >
+            전체 선택
+          </button>
+          <button
+            type="button"
+            className="rounded-md px-2 py-0.5 ring-1 ring-slate-700 hover:text-slate-200"
+            onClick={() => setSelected(new Set(devices.filter((d) => d.status === 'OFFLINE').map((d) => d.serial)))}
+          >
+            오프라인만
+          </button>
+          <button
+            type="button"
+            className="rounded-md px-2 py-0.5 ring-1 ring-slate-700 hover:text-slate-200 disabled:opacity-40"
+            disabled={selected.size === 0}
+            onClick={() => setSelected(new Set())}
+          >
+            해제
+          </button>
+        </div>
       </div>
 
       {visibleDevices.length === 0 ? (
@@ -425,6 +645,8 @@ export default function App() {
                     device={d}
                     frameStore={frameStore}
                     gridMirror={gridMirror}
+                    frameMode={frameMode}
+                    latestAgentVersion={latestAgentVersion}
                     selected={selected.has(d.serial)}
                     now={now}
                     onToggle={toggle}
@@ -438,6 +660,8 @@ export default function App() {
                     adbStatus={adbStatus}
                     adbByIp={adbByIp}
                     gridMirror={gridMirror}
+                    frameMode={frameMode}
+                    latestAgentVersion={latestAgentVersion}
                     showDetails={showDetails}
                     selected={selected.has(d.serial)}
                     now={now}
@@ -457,6 +681,7 @@ export default function App() {
         <MirrorModal
           device={inspectedDevice}
           frameStore={frameStore}
+          initialFrameMode={frameMode}
           busy={busy}
           onSend={(req) => void sendCommand({ ...req, target: inspectedDevice.serial })}
           onClose={closeInspect}
@@ -465,102 +690,204 @@ export default function App() {
 
       {showAddGuide && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           onClick={() => setShowAddGuide(false)}
         >
           <div
-            className="flex w-full max-w-lg flex-col gap-4 rounded-2xl bg-slate-900 p-6 ring-1 ring-slate-700"
+            className="flex max-h-[90vh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-2xl bg-slate-900 p-6 shadow-xl ring-1 ring-slate-700"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-50">새 기기 추가 방법 (초보자용 3단계)</h2>
+              <div>
+                <h2 className="text-base font-bold text-slate-50">USB로 기기 등록 · 재연결</h2>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  새 기기 최초 등록 또는 관제 PC Wi-Fi 변경 시 USB 케이블로 10초 만에 설정합니다.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowAddGuide(false)}
-                className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700"
+                className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
               >
                 ✕ 닫기
               </button>
             </div>
-            <ol className="flex flex-col gap-3 text-sm text-slate-300">
-              <li className="rounded-lg bg-slate-950/70 p-3 ring-1 ring-slate-800">
-                <div className="font-semibold text-sky-300">1단계 · 같은 Wi-Fi 연결</div>
-                <p className="mt-1 text-xs text-slate-400">
-                  새 기기 전원을 켜고, 이 관제 PC와 <strong>같은 Wi-Fi</strong>에 연결해 주세요.
-                </p>
-              </li>
-              <li className="rounded-lg bg-slate-950/70 p-3 ring-1 ring-slate-800">
-                <div className="font-semibold text-sky-300">2단계 · USB 케이블 연결 후 아래 버튼 클릭</div>
-                <p className="mt-1 text-xs text-slate-400">
-                  기기 화면이 켜진 상태에서 USB로 PC에 꽂고(헤드셋 내 &lsquo;USB 디버깅 허용&rsquo; 창이 뜨면{' '}
-                  <strong>항상 허용</strong>), 아래에서 기기 이름을 정해 바로 등록하세요.
-                </p>
-              </li>
-              <li className="rounded-lg bg-slate-950/70 p-3 ring-1 ring-slate-800">
-                <div className="font-semibold text-sky-300">3단계 · 등록 완료 후 USB 분리</div>
-                <p className="mt-1 text-xs text-slate-400">
-                  완료 메시지가 뜨면 USB를 뽑습니다. 잠시 후 이 대시보드에 자동으로 카드가 나타납니다!
-                  (또는 폴더의 <code className="rounded bg-slate-800 px-1 text-slate-200">scripts\add-quest.bat</code> 실행)
-                </p>
-              </li>
-            </ol>
 
-            <div className="rounded-lg bg-amber-400/10 p-3 text-xs text-amber-200 ring-1 ring-amber-400/25">
-              <div className="font-semibold text-amber-300">현장 운영 주의사항</div>
-              <ul className="mt-1 list-disc space-y-1 pl-4 text-amber-100/90">
-                <li>
-                  <strong>Wi-Fi 변경 시:</strong> 기기 IP가 바뀌는 것은 무관하지만, <strong>관제 PC의 IP</strong>가
-                  바뀌면 USB로 다시 등록해야 합니다. 전용 공유기에서 PC IP를 고정해 두면 재등록이 필요 없습니다.
-                </li>
-                <li>
-                  <strong>인터넷 없는 환경:</strong> 로컬 공유기만으로도 동작합니다. 기기에서 &lsquo;인터넷 연결
-                  없음&rsquo; 알림이 뜨면 <strong>연결 유지</strong>를 선택하세요.
-                </li>
-                <li>
-                  <strong>재부팅 후:</strong> 기기를 껐다 켜도 Agent는 자동 접속되지만, 무선 ADB 폴백(외부 앱 미러링 등)은
-                  보안상 초기화되므로 필요 시 USB로 다시 등록해 주세요.
-                </li>
-              </ul>
+            {/* 실시간 USB 연결 감지 상태 */}
+            <div className="flex flex-col gap-2 rounded-xl bg-slate-950 p-3.5 ring-1 ring-slate-800">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-200">실시간 연결 상태 확인</span>
+                <button
+                  type="button"
+                  onClick={() => void refreshAdb()}
+                  className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700"
+                >
+                  ↻ USB 다시 스캔
+                </button>
+              </div>
+
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-xs ring-1 ring-slate-800">
+                  <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${connected ? 'bg-emerald-400' : 'bg-rose-500'}`} />
+                  <div>
+                    <div className="font-semibold text-slate-100">1. 관제 서버</div>
+                    <div className="text-[11px] text-slate-400">{connected ? '정상 실행 중' : '연결 끊김'}</div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-xs ring-1 ring-slate-800">
+                  <span
+                    className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                      readyUsbDevices.length > 0
+                        ? 'bg-emerald-400'
+                        : unauthUsbDevices.length > 0
+                          ? 'animate-pulse bg-amber-400'
+                          : 'bg-slate-600'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-slate-100">2. USB 헤드셋 인식</div>
+                    <div className="truncate text-[11px] text-slate-400">
+                      {readyUsbDevices.length > 0
+                        ? (() => {
+                            const u = readyUsbDevices[0];
+                            const ex = deviceMap.get(u.serial);
+                            const name = ex?.alias ? `${ex.alias} · ` : '';
+                            return `${name}${u.model || '기기'} (${u.serial}) 준비됨`;
+                          })()
+                        : unauthUsbDevices.length > 0
+                          ? '헤드셋 내 [USB 디버깅 허용] 대기 중'
+                          : '연결된 USB 기기 없음'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {unauthUsbDevices.length > 0 && readyUsbDevices.length === 0 && (
+                <div className="rounded-lg bg-amber-400/15 px-3 py-2 text-xs text-amber-300 ring-1 ring-amber-400/30">
+                  <strong>조치 필요:</strong> 헤드셋을 착용하면 보이는 <strong>&lsquo;USB 디버깅을 허용하시겠습니까?&rsquo;</strong>{' '}
+                  창에서 <strong>[항상 허용]</strong>을 누른 뒤 위 <strong>↻ USB 다시 스캔</strong>을 눌러주세요.
+                </div>
+              )}
             </div>
 
-            <div className="flex flex-col gap-2 border-t border-slate-800 pt-3">
+            {/* 바로 등록 입력 & 실행 영역 */}
+            <div className="flex flex-col gap-2.5 rounded-xl bg-slate-950 p-4 ring-1 ring-slate-800">
+              <div className="text-xs font-semibold text-sky-300">기기 이름 지정 및 원클릭 등록</div>
+              {actionableUsbDevices.length > 1 ? (
+                <select
+                  value={provisionSerial}
+                  onChange={(e) => setProvisionSerial(e.target.value)}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400"
+                >
+                  {actionableUsbDevices.map((u) => {
+                    const ex = deviceMap.get(u.serial);
+                    const label = ex?.alias ? `${ex.alias} · ${u.model || 'XR 기기'}` : u.model || 'XR 기기';
+                    return (
+                      <option key={u.serial} value={u.serial}>
+                        대상 기기: {label} ({u.serial})
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : actionableUsbDevices.length === 1 ? (
+                <div className="rounded-lg bg-slate-900 px-3 py-2 text-xs text-slate-200 ring-1 ring-slate-800">
+                  대상 기기:{' '}
+                  <strong>
+                    {deviceMap.get(actionableUsbDevices[0].serial)?.alias
+                      ? `${deviceMap.get(actionableUsbDevices[0].serial)?.alias} · `
+                      : ''}
+                    {actionableUsbDevices[0].model || 'XR 기기'}
+                  </strong>{' '}
+                  ({actionableUsbDevices[0].serial})
+                </div>
+              ) : readyUsbDevices.length > 0 ? (
+                <div className="rounded-lg bg-emerald-400/10 px-3 py-2 text-xs text-emerald-300 ring-1 ring-emerald-400/25">
+                  연결된 USB 기기({readyUsbDevices.length}대)가 모두 최신 버전으로 정상 연결되어 있습니다.
+                </div>
+              ) : null}
               <div className="flex flex-wrap gap-2">
                 <input
                   value={newAlias}
                   onChange={(e) => setNewAlias(e.target.value)}
-                  placeholder="기기 이름 (예: Quest-03, 비우면 자동)"
-                  className="min-w-[12rem] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-sky-400"
+                  placeholder="기기 이름 (예: No.2, Quest-03 · 비워두면 기존 이름 유지)"
+                  className="min-w-[13rem] flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-sky-400"
                 />
                 <button
                   type="button"
                   disabled={!connected || provisioning}
-                  onClick={async () => {
-                    setProvisioning(true);
-                    setProvisionRes(null);
-                    try {
-                      const res = await provisionUsb(newAlias);
-                      setProvisionRes(res);
-                      if (res.ok) setNewAlias('');
-                    } finally {
-                      setProvisioning(false);
-                    }
-                  }}
-                  className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-40"
+                  onClick={() => void runProvision()}
+                  className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  {provisioning ? '등록 진행 중…' : '🔌 USB 연결된 기기 바로 등록'}
+                  {provisioning ? '⏳ 설치 및 연결 중…' : '🔌 USB 연결된 기기 바로 등록'}
                 </button>
+                {actionableUsbDevices.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={!connected || provisioning}
+                    onClick={() => void runProvisionAll()}
+                    className="rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    대상 {actionableUsbDevices.length}대 일괄 등록
+                  </button>
+                )}
               </div>
-              {provisionRes && (
-                <div
-                  className={`rounded-lg px-3 py-2 text-xs ring-1 ${
-                    provisionRes.ok
-                      ? 'bg-emerald-500/10 text-emerald-300 ring-emerald-500/30'
-                      : 'bg-rose-500/10 text-rose-300 ring-rose-500/30'
-                  }`}
-                >
-                  {provisionRes.message}
+              {provisioning && (
+                <div className="text-xs text-sky-300">
+                  Agent 설치 · 필수 권한 부여 · 관제 서버 주소 주입 · 접속 확인을 자동으로 수행 중입니다 (약 5~15초, 헤드셋 미착용 상태에서도 동작합니다)…
                 </div>
               )}
+              {provisionRes && (
+                <div
+                  className={`rounded-lg px-3.5 py-2.5 text-xs leading-relaxed ring-1 ${
+                    provisionRes.ok
+                      ? 'bg-emerald-400/15 text-emerald-300 ring-emerald-400/35'
+                      : 'bg-rose-400/15 text-rose-300 ring-rose-400/35'
+                  }`}
+                >
+                  <div className="font-semibold">{provisionRes.ok ? '✅ 등록 완료' : '⚠ 등록 확인 필요'}</div>
+                  <div className="mt-0.5 text-slate-100">{provisionRes.message}</div>
+                </div>
+              )}
+            </div>
+
+            {/* 초보자용 3단계 가이드 */}
+            <ol className="grid gap-2.5 text-xs sm:grid-cols-3">
+              <li className="rounded-lg bg-slate-950 p-3 ring-1 ring-slate-800">
+                <div className="font-semibold text-sky-300">1단계 · 같은 Wi-Fi</div>
+                <p className="mt-1 leading-relaxed text-slate-300">
+                  기기 전원을 켜고 관제 PC와 <strong className="text-slate-100">동일한 Wi-Fi</strong>에 연결합니다.
+                </p>
+              </li>
+              <li className="rounded-lg bg-slate-950 p-3 ring-1 ring-slate-800">
+                <div className="font-semibold text-sky-300">2단계 · USB 연결</div>
+                <p className="mt-1 leading-relaxed text-slate-300">
+                  USB 케이블을 연결하고 최초 1회 헤드셋 내 <strong className="text-slate-100">USB 디버깅 항상 허용</strong>을 누릅니다.
+                </p>
+              </li>
+              <li className="rounded-lg bg-slate-950 p-3 ring-1 ring-slate-800">
+                <div className="font-semibold text-sky-300">3단계 · 등록 후 분리</div>
+                <p className="mt-1 leading-relaxed text-slate-300">
+                  위 등록 버튼을 눌러 완료 메시지가 뜨면 <strong className="text-slate-100">USB를 뽑아도 무선으로 유지</strong>됩니다.
+                </p>
+              </li>
+            </ol>
+
+            {/* 현장 운영 주의사항 (라이트/다크 모든 테마 고대비 보장) */}
+            <div className="rounded-xl bg-amber-400/15 p-3.5 text-xs ring-1 ring-amber-400/35">
+              <div className="font-semibold text-amber-300">💡 현장 운영 주의사항</div>
+              <ul className="mt-1.5 list-disc space-y-1 pl-4 leading-relaxed text-slate-200">
+                <li>
+                  <strong className="text-slate-50">관제 PC Wi-Fi/IP 변경 시:</strong> 기기 IP가 바뀌는 것은 무관하지만,{' '}
+                  <strong className="text-slate-50">관제 PC의 IP</strong>가 바뀌면 기존 기기가 이전 IP로 접속을 시도하므로 USB를 꽂아 위 버튼으로 다시 등록해 주세요. (기존 기기 이름은 그대로 유지됩니다)
+                </li>
+                <li>
+                  <strong className="text-slate-50">인터넷 없는 공유기 환경:</strong> 폐쇄망에서도 정상 동작합니다. 헤드셋에 &lsquo;인터넷 연결 없음&rsquo; 알림이 뜨면 <strong className="text-slate-50">연결 유지</strong>를 선택하세요.
+                </li>
+                <li>
+                  <strong className="text-slate-50">헤드셋 재부팅 후:</strong> 전원을 껐다 켜도 관제 서버 접속은 자동 복구됩니다. (외부 앱 ADB 폴백이 필요할 때만 USB로 1회 재연결)
+                </li>
+              </ul>
             </div>
           </div>
         </div>
