@@ -269,7 +269,7 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
     case 'REBOOT_DEVICE':
       return 'reboot';
     case 'SHUTDOWN_DEVICE':
-      return 'reboot -p';
+      return 'svc power shutdown 2>/dev/null || reboot -p 2>/dev/null || setprop sys.powerctl shutdown';
     case 'SET_KIOSK':
     case 'SET_MIRROR':
     case 'SET_ALIAS':

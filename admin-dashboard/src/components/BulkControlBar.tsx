@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { CommandRequest } from '@protocol';
 import type { InstalledApp } from '../hooks/useQuestSocket';
+import AppPicker, { type FavoriteApp } from './AppPicker';
 
 interface Props {
   targetLabel: string;
@@ -17,11 +18,32 @@ interface Props {
 type KioskMode = 'keep' | 'on' | 'off';
 
 const LS_KEY = 'questmdm.packageName';
+const FAV_KEY = 'questmdm.favoriteApps';
+
 const safeGet = (): string => {
   try {
     return localStorage.getItem(LS_KEY) ?? '';
   } catch {
     return '';
+  }
+};
+
+const safeGetFavorites = (): FavoriteApp[] => {
+  try {
+    const raw = localStorage.getItem(FAV_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is FavoriteApp =>
+        typeof x === 'object' &&
+        x !== null &&
+        typeof (x as FavoriteApp).packageName === 'string' &&
+        (x as FavoriteApp).packageName.trim() !== '' &&
+        typeof (x as FavoriteApp).label === 'string',
+    );
+  } catch {
+    return [];
   }
 };
 
@@ -40,6 +62,7 @@ export default function BulkControlBar({
   onSend,
 }: Props) {
   const [pkg, setPkg] = useState(safeGet);
+  const [favorites, setFavorites] = useState<FavoriteApp[]>(safeGetFavorites);
   const [scene, setScene] = useState('');
   const [kiosk, setKiosk] = useState<KioskMode>('keep');
   const [volumePct, setVolumePct] = useState(50);
@@ -54,20 +77,41 @@ export default function BulkControlBar({
     }
   }, [pkg]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(FAV_KEY, JSON.stringify(favorites));
+    } catch {
+      /* ignore */
+    }
+  }, [favorites]);
+
+  const toggleFavorite = (app: FavoriteApp) => {
+    setFavorites((prev) => {
+      if (prev.some((f) => f.packageName === app.packageName)) {
+        return prev.filter((f) => f.packageName !== app.packageName);
+      }
+      return [...prev, { packageName: app.packageName, label: app.label || app.packageName }];
+    });
+  };
+
   const off = disabled || busy || targetCount === 0;
   const trimmed = pkg.trim();
 
-  const launch = () => {
+  const launchPackage = (targetPkg: string) => {
+    const clean = targetPkg.trim();
+    if (!clean) return;
     const sceneIndex = scene.trim() === '' ? undefined : Number.parseInt(scene, 10);
     onSend({
       action: 'LAUNCH_APP',
       params: {
-        packageName: trimmed,
+        packageName: clean,
         ...(kiosk !== 'keep' ? { enableKiosk: kiosk === 'on' } : {}),
         ...(sceneIndex !== undefined && Number.isInteger(sceneIndex) ? { sceneIndex } : {}),
       },
     });
   };
+
+  const launch = () => launchPackage(trimmed);
 
   const reboot = () => {
     if (window.confirm(`${targetLabel} (${targetCount}대) 를 재부팅합니다. 계속할까요?`)) {
@@ -103,32 +147,16 @@ export default function BulkControlBar({
         </span>
         {busy && <span className="animate-pulse text-[11px] text-amber-300">처리 중…</span>}
 
-        <div className="flex min-w-[13rem] flex-1 items-center gap-1">
-          <input
-            value={pkg}
-            onChange={(e) => setPkg(e.target.value)}
-            list="questmdm-installed-apps"
-            placeholder="앱 패키지명 (예: com.example.content)"
-            spellCheck={false}
-            className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 outline-none focus:border-sky-400"
-          />
-          <datalist id="questmdm-installed-apps">
-            {apps.map((a) => (
-              <option key={a.packageName} value={a.packageName}>
-                {a.label}
-              </option>
-            ))}
-          </datalist>
-          <button
-            type="button"
-            disabled={disabled || targetCount === 0 || loadingApps}
-            onClick={() => void loadApps()}
-            title="설치된 앱 목록 불러오기"
-            className="shrink-0 rounded-md bg-slate-800 px-2 py-1 text-xs font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700 disabled:opacity-40"
-          >
-            {loadingApps ? '…' : '📋'}
-          </button>
-        </div>
+        <AppPicker
+          value={pkg}
+          apps={apps}
+          favorites={favorites}
+          loadingApps={loadingApps}
+          disabled={disabled || targetCount === 0}
+          onChange={setPkg}
+          onToggleFavorite={toggleFavorite}
+          onRefreshApps={() => void loadApps()}
+        />
 
         <input
           value={scene}
@@ -194,6 +222,55 @@ export default function BulkControlBar({
           {gridMirror ? '📺 모니터링 켜짐' : '📺 모니터링'}
         </button>
       </div>
+
+      {/* 즐겨찾기 퀵 바 */}
+      {favorites.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/70 pt-2">
+          <span className="shrink-0 text-[11px] font-semibold text-amber-300">★ 즐겨찾기</span>
+          {favorites.map((fav) => {
+            const active = fav.packageName === trimmed;
+            return (
+              <div
+                key={fav.packageName}
+                className={`inline-flex items-center overflow-hidden rounded-md text-xs ring-1 transition ${
+                  active
+                    ? 'bg-sky-500/20 text-sky-200 ring-sky-400/50'
+                    : 'bg-slate-950/70 text-slate-200 ring-slate-700/80 hover:ring-slate-500'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setPkg(fav.packageName)}
+                  title={`${fav.label} (${fav.packageName}) 선택`}
+                  className="max-w-[11rem] truncate px-2 py-0.5 text-left font-medium hover:text-sky-300"
+                >
+                  {fav.label}
+                </button>
+                <button
+                  type="button"
+                  disabled={off}
+                  onClick={() => {
+                    setPkg(fav.packageName);
+                    launchPackage(fav.packageName);
+                  }}
+                  title={`${fav.label} 바로 실행`}
+                  className="border-l border-slate-700/80 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 hover:bg-sky-500 hover:text-slate-950 disabled:opacity-40"
+                >
+                  ▶
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggleFavorite(fav)}
+                  title="즐겨찾기에서 제거"
+                  className="border-l border-slate-700/80 px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                >
+                  ✕
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* 2행: 전원 · 음량/밝기 · 슬립방지 · 교육생 제어 (초슬림 1줄) */}
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t border-slate-800/80 pt-2 text-xs">
