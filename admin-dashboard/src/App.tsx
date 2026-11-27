@@ -18,15 +18,32 @@ type FilterMode = 'all' | 'online' | 'offline' | 'warn';
 type SortMode = 'name' | 'attention' | 'battery';
 type ViewMode = 'screen' | 'detail';
 type ThemeMode = 'navy' | 'light' | 'dark';
+type StreamQuality = 'hotspot' | 'standard' | 'high';
 
-const GRID_MIRROR = { enabled: true, fps: 10, width: 480, height: 270, quality: 45 } as const;
-const INSPECT_MIRROR = { enabled: true, fps: 30, width: 1280, height: 720, quality: 55 } as const;
+const GRID_MIRROR_PRESETS: Record<
+  StreamQuality,
+  { enabled: true; fps: number; width: number; height: number; quality: number }
+> = {
+  hotspot: { enabled: true, fps: 5, width: 384, height: 216, quality: 35 },
+  standard: { enabled: true, fps: 8, width: 480, height: 270, quality: 45 },
+  high: { enabled: true, fps: 12, width: 640, height: 360, quality: 55 },
+};
+
+const INSPECT_MIRROR_PRESETS: Record<
+  StreamQuality,
+  { enabled: true; fps: number; width: number; height: number; quality: number }
+> = {
+  hotspot: { enabled: true, fps: 15, width: 960, height: 540, quality: 48 },
+  standard: { enabled: true, fps: 24, width: 1280, height: 720, quality: 55 },
+  high: { enabled: true, fps: 30, width: 1280, height: 720, quality: 65 },
+};
 
 const VIEW_KEY = 'questmdm.viewMode';
 const SORT_KEY = 'questmdm.sortMode';
 const THEME_KEY = 'questmdm.theme';
 const MIRROR_KEY = 'questmdm.gridMirror';
 const FRAME_MODE_KEY = 'questmdm.frameMode';
+const STREAM_QUALITY_KEY = 'questmdm.streamQuality';
 
 function readStorage<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -104,6 +121,9 @@ export default function App() {
   const [frameMode, setFrameMode] = useState<FrameViewMode>(() =>
     readStorage<FrameViewMode>(FRAME_MODE_KEY, ['crop', 'blend', 'mono', 'sbs'], 'crop'),
   );
+  const [streamQuality, setStreamQuality] = useState<StreamQuality>(() =>
+    readStorage<StreamQuality>(STREAM_QUALITY_KEY, ['hotspot', 'standard', 'high'], 'hotspot'),
+  );
   const [showDetails, setShowDetails] = useState(false);
   const autoFetchedApps = useRef(false);
   const fetchedProfiles = useRef(false);
@@ -129,6 +149,10 @@ export default function App() {
     writeStorage(FRAME_MODE_KEY, frameMode);
   }, [frameMode]);
 
+  useEffect(() => {
+    writeStorage(STREAM_QUALITY_KEY, streamQuality);
+  }, [streamQuality]);
+
   // 새로고침/재연결 시 화면 모니터링이 켜져 있었다면 자동으로 재개
   useEffect(() => {
     if (!connected) {
@@ -138,8 +162,8 @@ export default function App() {
     if (!gridMirror || autoResumedMirror.current) return;
     if (!devices.some((d) => d.agentConnected)) return;
     autoResumedMirror.current = true;
-    void sendCommand({ target: 'ALL', action: 'SET_MIRROR', params: { ...GRID_MIRROR } });
-  }, [connected, gridMirror, devices, sendCommand]);
+    void sendCommand({ target: 'ALL', action: 'SET_MIRROR', params: { ...GRID_MIRROR_PRESETS[streamQuality] } });
+  }, [connected, gridMirror, devices, sendCommand, streamQuality]);
 
   // 목록에서 사라진 기기가 선택에 남지 않도록 정리
   useEffect(() => {
@@ -221,23 +245,47 @@ export default function App() {
   const send = (req: Omit<CommandRequest, 'target'>) =>
     void sendCommand({ ...req, target: selected.size > 0 ? [...selected] : 'ALL' });
 
+  const changeStreamQuality = (next: StreamQuality) => {
+    setStreamQuality(next);
+    if (inspectSerial) {
+      void sendCommand({
+        target: inspectSerial,
+        action: 'SET_MIRROR',
+        params: { ...INSPECT_MIRROR_PRESETS[next] },
+      });
+    } else if (gridMirror) {
+      void sendCommand({
+        target: 'ALL',
+        action: 'SET_MIRROR',
+        params: { ...GRID_MIRROR_PRESETS[next] },
+      });
+    }
+  };
+
   const toggleGridMirror = () => {
     const next = !gridMirror;
     setGridMirror(next);
     if (!next) clearFrames();
     send({
       action: 'SET_MIRROR',
-      params: next ? { ...GRID_MIRROR } : { enabled: false },
+      params: next ? { ...GRID_MIRROR_PRESETS[streamQuality] } : { enabled: false },
     });
   };
 
   const openInspect = (serial: string) => {
     if (!gridMirror) clearFrames(serial);
     setInspectSerial(serial);
+    // 핫스팟/다중 기기 대역폭 집중: 확대 보기 동안 나머지 기기 스트림 일시 중지
+    if (gridMirror) {
+      const others = devices.filter((d) => d.serial !== serial && d.status === 'ONLINE').map((d) => d.serial);
+      if (others.length > 0) {
+        void sendCommand({ target: others, action: 'SET_MIRROR', params: { enabled: false } });
+      }
+    }
     void sendCommand({
       target: serial,
       action: 'SET_MIRROR',
-      params: { ...INSPECT_MIRROR },
+      params: { ...INSPECT_MIRROR_PRESETS[streamQuality] },
     });
   };
 
@@ -246,11 +294,19 @@ export default function App() {
     const serial = inspectSerial;
     setInspectSerial(null);
     if (!gridMirror) clearFrames(serial);
-    void sendCommand({
-      target: serial,
-      action: 'SET_MIRROR',
-      params: gridMirror ? { ...GRID_MIRROR } : { enabled: false },
-    });
+    if (gridMirror) {
+      void sendCommand({
+        target: 'ALL',
+        action: 'SET_MIRROR',
+        params: { ...GRID_MIRROR_PRESETS[streamQuality] },
+      });
+    } else {
+      void sendCommand({
+        target: serial,
+        action: 'SET_MIRROR',
+        params: { enabled: false },
+      });
+    }
   };
 
   const inspectedDevice = inspectSerial ? devices.find((d) => d.serial === inspectSerial) : undefined;
@@ -578,6 +634,24 @@ export default function App() {
               }`}
             >
               {m === 'crop' ? '중앙 크롭' : m === 'blend' ? '양안 합성' : m === 'mono' ? '단안' : '양안'}
+            </button>
+          ))}
+        </div>
+
+        <div
+          className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800"
+          title="네트워크 환경별 미러링 대역폭 프리셋 (핫스팟=5fps 저대역폭)"
+        >
+          {(['hotspot', 'standard', 'high'] as const).map((q) => (
+            <button
+              key={q}
+              type="button"
+              onClick={() => changeStreamQuality(q)}
+              className={`rounded-md px-2 py-0.5 font-medium transition ${
+                streamQuality === q ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {q === 'hotspot' ? '핫스팟' : q === 'standard' ? '표준' : '고화질'}
             </button>
           ))}
         </div>

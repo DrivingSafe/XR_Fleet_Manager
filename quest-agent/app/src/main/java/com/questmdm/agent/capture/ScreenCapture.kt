@@ -3,7 +3,9 @@ package com.questmdm.agent.capture
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -11,7 +13,6 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.HandlerThread
-import android.util.Base64
 import android.util.Log
 import java.io.ByteArrayOutputStream
 
@@ -28,7 +29,7 @@ class ScreenCapture(
     interface Listener {
         fun onCaptureStarted(width: Int, height: Int, fps: Int)
         fun onCaptureFailed(reason: String)
-        fun onFrame(width: Int, height: Int, base64Jpeg: String, timestamp: Long)
+        fun onFrame(width: Int, height: Int, jpegBytes: ByteArray, timestamp: Long)
     }
 
     companion object {
@@ -68,6 +69,11 @@ class ScreenCapture(
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var reusableRawBitmap: Bitmap? = null
+    private var reusableCroppedBitmap: Bitmap? = null
+    private var reusableCroppedCanvas: Canvas? = null
+    private val reusableOut = ByteArrayOutputStream(32 * 1024)
+    private val cropRect = Rect()
     private var lastFrameAtMs = 0L
     private var requestingPermission = false
 
@@ -187,22 +193,32 @@ class ScreenCapture(
                 val rowPadding = rowStride - pixelStride * w
                 val rawWidth = w + (if (pixelStride > 0) rowPadding / pixelStride else 0)
 
-                val rawBitmap = Bitmap.createBitmap(rawWidth, h, Bitmap.Config.ARGB_8888)
+                var rawBitmap = reusableRawBitmap
+                if (rawBitmap == null || rawBitmap.isRecycled || rawBitmap.width != rawWidth || rawBitmap.height != h) {
+                    runCatching { rawBitmap?.recycle() }
+                    rawBitmap = Bitmap.createBitmap(rawWidth, h, Bitmap.Config.ARGB_8888)
+                    reusableRawBitmap = rawBitmap
+                }
                 rawBitmap.copyPixelsFromBuffer(buffer)
+
                 val finalBitmap = if (rawWidth != w) {
-                    val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, w, h)
-                    rawBitmap.recycle()
+                    var cropped = reusableCroppedBitmap
+                    if (cropped == null || cropped.isRecycled || cropped.width != w || cropped.height != h) {
+                        runCatching { cropped?.recycle() }
+                        cropped = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        reusableCroppedBitmap = cropped
+                        reusableCroppedCanvas = Canvas(cropped)
+                    }
+                    cropRect.set(0, 0, w, h)
+                    reusableCroppedCanvas?.drawBitmap(rawBitmap, cropRect, cropRect, null)
                     cropped
                 } else {
                     rawBitmap
                 }
 
-                val out = ByteArrayOutputStream(w * h / 4)
-                finalBitmap.compress(Bitmap.CompressFormat.JPEG, targetQuality, out)
-                finalBitmap.recycle()
-
-                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                listener.onFrame(w, h, b64, now)
+                reusableOut.reset()
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, targetQuality, reusableOut)
+                listener.onFrame(w, h, reusableOut.toByteArray(), now)
             } catch (e: Exception) {
                 Log.w(TAG, "Frame encode failed: ${e.message}")
             } finally {
@@ -230,5 +246,10 @@ class ScreenCapture(
         imageReader = null
         runCatching { mediaProjection?.stop() }
         mediaProjection = null
+        runCatching { reusableRawBitmap?.recycle() }
+        reusableRawBitmap = null
+        runCatching { reusableCroppedBitmap?.recycle() }
+        reusableCroppedBitmap = null
+        reusableCroppedCanvas = null
     }
 }

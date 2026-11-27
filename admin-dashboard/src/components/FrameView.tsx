@@ -20,7 +20,7 @@ interface Props {
 
 export default function FrameView({ frame, alt, mode = 'crop', blendShiftPct = 4, className = '' }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const src = `data:${frame.mimeType ?? 'image/jpeg'};base64,${frame.data}`;
+  const src = frame.src;
 
   useEffect(() => {
     if (mode !== 'blend') return;

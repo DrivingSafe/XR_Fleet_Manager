@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Adb } from '@devicefarmer/adbkit';
 
+let cachedAdbBin: string | null | undefined;
+
 export function resolveAdbBin(): string | undefined {
+  if (cachedAdbBin !== undefined) return cachedAdbBin ?? undefined;
+  const found = resolveAdbBinUncached();
+  cachedAdbBin = found ?? null;
+  return found;
+}
+
+function resolveAdbBinUncached(): string | undefined {
   if (process.env.ADB_PATH && fs.existsSync(process.env.ADB_PATH)) return process.env.ADB_PATH;
   // 이미 떠 있는 adb 서버와 같은 바이너리를 써서 버전 불일치 재시작을 방지
   try {
@@ -178,9 +187,11 @@ export class AdbBackupExecutor implements AdbExecutor {
     } finally {
       clearTimeout(settleTimer);
       clearTimeout(timer);
-      // 성공/실패/타임아웃 어느 경우든 세션 정리 (실패해도 무시)
+      // 성공/실패/타임아웃 어느 경우든 세션 정리 (미러링 중인 기기는 세션 유지)
       work.catch(() => undefined);
-      Promise.resolve(this.client.disconnect(ip, this.devicePort)).catch(() => undefined);
+      if (!this.mirrorConnected.has(ip)) {
+        Promise.resolve(this.client.disconnect(ip, this.devicePort)).catch(() => undefined);
+      }
     }
   }
 

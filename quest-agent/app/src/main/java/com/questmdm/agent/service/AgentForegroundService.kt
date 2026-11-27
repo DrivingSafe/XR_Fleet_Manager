@@ -49,9 +49,11 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
+import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
@@ -85,6 +87,10 @@ class AgentForegroundService :
         /** LAUNCH_APP 실행 후 Resumed 확인 폴링 (총 대기는 서버 ACK 타임아웃 3s 이내) */
         private const val LAUNCH_VERIFY_INTERVAL_MS = 300L
         private const val LAUNCH_VERIFY_DEADLINE_MS = 2_400L
+        /** 프레임 송신 큐 상한 (192KB): 핫스팟 지연 시 제어 명령/텔레메트리 블로킹 방지 */
+        private const val MAX_FRAME_QUEUE_BYTES = 196_608L
+        private const val BINARY_FRAME_MAGIC: Byte = 0x01
+        private const val BINARY_MIME_JPEG: Byte = 0x00
 
         fun start(context: Context, action: String = ACTION_START) {
             val intent = Intent(context, AgentForegroundService::class.java).setAction(action)
@@ -181,7 +187,7 @@ class AgentForegroundService :
         kiosk = SoftKioskManager(this, worker, config, this)
         sdkServer = LocalSdkServer(Protocol.LOCAL_SDK_PORT, this)
         screenCapture = ScreenCapture(this, this) {
-            wsConnected && (webSocket?.queueSize() ?: Long.MAX_VALUE) < 1_048_576L
+            wsConnected && (webSocket?.queueSize() ?: Long.MAX_VALUE) < MAX_FRAME_QUEUE_BYTES
         }
 
         sdkServer.start()
@@ -382,6 +388,23 @@ class AgentForegroundService :
         val ws = webSocket ?: return false
         if (!wsConnected) return false
         return ws.send(json.toString())
+    }
+
+    private fun sendBinaryFrame(width: Int, height: Int, jpegBytes: ByteArray, timestamp: Long): Boolean {
+        val ws = webSocket ?: return false
+        if (!wsConnected) return false
+        val serialBytes = config.serial.toByteArray(Charsets.UTF_8)
+        val serialLen = serialBytes.size.coerceAtMost(255)
+        val buf = ByteBuffer.allocate(15 + serialLen + jpegBytes.size)
+        buf.put(BINARY_FRAME_MAGIC)
+        buf.put(BINARY_MIME_JPEG)
+        buf.put(serialLen.toByte())
+        buf.putShort(width.coerceIn(0, 65535).toShort())
+        buf.putShort(height.coerceIn(0, 65535).toShort())
+        buf.putDouble(timestamp.toDouble())
+        buf.put(serialBytes, 0, serialLen)
+        buf.put(jpegBytes)
+        return ws.send(ByteString.of(buf.array(), 0, buf.position()))
     }
 
     // ═══════════════════════════════════════════ Telemetry
@@ -1022,7 +1045,7 @@ class AgentForegroundService :
 
     override fun onSdkFrame(width: Int, height: Int, data: String, timestamp: Long) {
         worker.post {
-            if (wsConnected && (webSocket?.queueSize() ?: Long.MAX_VALUE) < 1_048_576L) {
+            if (wsConnected && (webSocket?.queueSize() ?: Long.MAX_VALUE) < MAX_FRAME_QUEUE_BYTES) {
                 send(Protocol.frame(config.serial, width, height, data, timestamp))
             }
         }
@@ -1048,10 +1071,10 @@ class AgentForegroundService :
         }
     }
 
-    override fun onFrame(width: Int, height: Int, base64Jpeg: String, timestamp: Long) {
+    override fun onFrame(width: Int, height: Int, jpegBytes: ByteArray, timestamp: Long) {
         worker.post {
-            if (wsConnected && mirrorDesired && (webSocket?.queueSize() ?: Long.MAX_VALUE) < 1_048_576L) {
-                send(Protocol.frame(config.serial, width, height, base64Jpeg, timestamp))
+            if (wsConnected && mirrorDesired && (webSocket?.queueSize() ?: Long.MAX_VALUE) < MAX_FRAME_QUEUE_BYTES) {
+                sendBinaryFrame(width, height, jpegBytes, timestamp)
             }
         }
     }

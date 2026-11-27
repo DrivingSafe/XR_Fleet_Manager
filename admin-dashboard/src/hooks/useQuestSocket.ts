@@ -11,6 +11,10 @@ const HOST = import.meta.env.VITE_SERVER_HOST ?? window.location.hostname;
 const WS_URL = `ws://${HOST}:${import.meta.env.VITE_WS_PORT ?? 8080}/dashboard`;
 export const API_URL = `http://${HOST}:${import.meta.env.VITE_API_PORT ?? 3000}`;
 
+const BINARY_FRAME_MAGIC = 0x01;
+const BINARY_HEADER_FIXED_BYTES = 15;
+const textDecoder = new TextDecoder();
+
 export interface CommandRun {
   action: CommandRequest['action'];
   at: number;
@@ -78,11 +82,28 @@ export function useQuestSocket(): QuestSocket {
     const open = () => {
       if (disposed) return;
       ws = new WebSocket(WS_URL);
+      ws.binaryType = 'arraybuffer';
       ws.onopen = () => {
         attempt.current = 0;
         setConnected(true);
       };
       ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          const buf = ev.data;
+          if (buf.byteLength <= BINARY_HEADER_FIXED_BYTES) return;
+          const view = new DataView(buf);
+          if (view.getUint8(0) !== BINARY_FRAME_MAGIC) return;
+          const mimeType = view.getUint8(1) === 1 ? 'image/png' : 'image/jpeg';
+          const serialLen = view.getUint8(2);
+          if (serialLen === 0 || buf.byteLength <= BINARY_HEADER_FIXED_BYTES + serialLen) return;
+          const width = view.getUint16(3, false);
+          const height = view.getUint16(5, false);
+          const timestamp = view.getFloat64(7, false);
+          const serial = textDecoder.decode(new Uint8Array(buf, BINARY_HEADER_FIXED_BYTES, serialLen));
+          const payload = new Uint8Array(buf, BINARY_HEADER_FIXED_BYTES + serialLen);
+          frameStore.setBinary(serial, payload, mimeType, width, height, timestamp);
+          return;
+        }
         let msg: DashboardMessage;
         try {
           msg = JSON.parse(ev.data as string) as DashboardMessage;

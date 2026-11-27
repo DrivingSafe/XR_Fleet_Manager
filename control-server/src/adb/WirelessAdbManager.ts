@@ -7,7 +7,16 @@ import { resolveFfmpegBin } from './AdbMirrorManager';
 
 const execFileAsync = promisify(execFile);
 
+let cachedScrcpyBin: string | null | undefined;
+
 export function resolveScrcpyBin(): string | undefined {
+  if (cachedScrcpyBin !== undefined) return cachedScrcpyBin ?? undefined;
+  const found = resolveScrcpyBinUncached();
+  cachedScrcpyBin = found ?? null;
+  return found;
+}
+
+function resolveScrcpyBinUncached(): string | undefined {
   if (process.env.SCRCPY_PATH && fs.existsSync(process.env.SCRCPY_PATH)) return process.env.SCRCPY_PATH;
   const bundled = path.resolve(__dirname, '../../../prebuilt/tools/scrcpy/scrcpy.exe');
   if (fs.existsSync(bundled)) return bundled;

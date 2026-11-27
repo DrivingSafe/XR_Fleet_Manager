@@ -7,11 +7,32 @@ import { resolveAdbBin, type AdbExecutor } from './AdbBackupExecutor';
 export interface AdbFramePayload {
   serial: string;
   timestamp: number;
-  data: string;
+  data: Buffer;
+  width: number;
+  height: number;
   mimeType: 'image/jpeg' | 'image/png';
 }
 
+export interface AdbMirrorOptions {
+  fps?: number;
+  width?: number;
+  height?: number;
+  quality?: number;
+}
+
+const JPEG_SOI = Buffer.from([0xff, 0xd8]);
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+
+let cachedFfmpegBin: string | null | undefined;
+
 export function resolveFfmpegBin(): string | undefined {
+  if (cachedFfmpegBin !== undefined) return cachedFfmpegBin ?? undefined;
+  const found = resolveFfmpegBinUncached();
+  cachedFfmpegBin = found ?? null;
+  return found;
+}
+
+function resolveFfmpegBinUncached(): string | undefined {
   if (process.env.FFMPEG_PATH && fs.existsSync(process.env.FFMPEG_PATH)) return process.env.FFMPEG_PATH;
   const prebuilt = path.resolve(__dirname, '../../../prebuilt/ffmpeg.exe');
   if (fs.existsSync(prebuilt)) return prebuilt;
@@ -47,16 +68,39 @@ export function resolveFfmpegBin(): string | undefined {
   return undefined;
 }
 
+interface MirrorProfile {
+  fps: number;
+  width: number;
+  height: number;
+  bitRate: number;
+  qscale: number;
+}
+
+function resolveMirrorProfile(opts?: AdbMirrorOptions): MirrorProfile {
+  const fps = Math.max(1, Math.min(30, Math.round(opts?.fps ?? 8)));
+  const rawW = Math.max(160, Math.min(1280, Math.round(opts?.width ?? 480)));
+  const rawH = Math.max(90, Math.min(720, Math.round(opts?.height ?? 270)));
+  // H.264 인코더는 16의 배수 해상도에서 가장 안정적
+  const width = Math.max(160, Math.round(rawW / 16) * 16);
+  const height = Math.max(96, Math.round(rawH / 16) * 16);
+  const bitRate = width >= 960 ? 2_000_000 : fps <= 6 ? 700_000 : 1_200_000;
+  const quality = opts?.quality ?? 45;
+  // ffmpeg mjpeg -q:v: 2(최고) ~ 31(최저). quality 35→10, 45→8, 55→6
+  const qscale = Math.max(3, Math.min(14, Math.round(16 - quality * 0.18)));
+  return { fps, width, height, bitRate, qscale };
+}
+
 interface MirrorSession {
   active: boolean;
   timer?: NodeJS.Timeout;
   ip: string;
+  profile: MirrorProfile;
   procs: ChildProcess[];
 }
 
 /**
  * Unity SDK 미탑재 앱(YouTube, 타사 앱, Quest 홈 등)을 위한 무선 ADB 화면 미러링 폴백.
- * - PC에 ffmpeg가 있으면 Quest `screenrecord --output-format=h264` → ffmpeg MJPEG 파이프로 15fps 전송
+ * - PC에 ffmpeg가 있으면 Quest `screenrecord --output-format=h264` → ffmpeg MJPEG 파이프로 전송
  * - 미지원 시 기존 `screencap` 스냅샷 루프로 자동 폴백
  */
 export class AdbMirrorManager {
@@ -69,12 +113,12 @@ export class AdbMirrorManager {
     private readonly log: (msg: string) => void = () => undefined,
   ) {}
 
-  syncDevices(devices: DeviceSnapshot[], enabled: boolean): void {
+  syncDevices(devices: DeviceSnapshot[], enabled: boolean, opts?: AdbMirrorOptions): void {
     for (const d of devices) {
       if (!enabled || d.sdkConnected || d.status !== 'ONLINE' || d.ip === '0.0.0.0') {
         this.stop(d.serial);
       } else {
-        this.start(d.serial, d.ip);
+        this.start(d.serial, d.ip, opts);
       }
     }
   }
@@ -89,16 +133,27 @@ export class AdbMirrorManager {
     }
   }
 
-  start(serial: string, ip: string): void {
+  start(serial: string, ip: string, opts?: AdbMirrorOptions): void {
     if ((!this.adb.captureScreen && !this.ffmpegBin) || ip === '0.0.0.0') return;
+    const profile = resolveMirrorProfile(opts);
     const existing = this.sessions.get(serial);
     if (existing?.active) {
       existing.ip = ip;
-      return;
+      const changed =
+        existing.profile.fps !== profile.fps ||
+        existing.profile.width !== profile.width ||
+        existing.profile.height !== profile.height ||
+        existing.profile.bitRate !== profile.bitRate;
+      if (!changed) return;
+      this.stop(serial);
     }
-    const state: MirrorSession = { active: true, ip, procs: [] };
+    const state: MirrorSession = { active: true, ip, profile, procs: [] };
     this.sessions.set(serial, state);
-    this.log(`[adb-mirror] started for ${serial} (${ip}, mode=${this.ffmpegBin ? 'h264-15fps' : 'screencap'})`);
+    this.log(
+      `[adb-mirror] started for ${serial} (${ip}, mode=${
+        this.ffmpegBin ? `h264-${profile.width}x${profile.height}@${profile.fps}fps` : 'screencap'
+      })`,
+    );
     void this.loop(serial, state);
   }
 
@@ -157,8 +212,10 @@ export class AdbMirrorManager {
           if (png.length > 0) {
             this.onFrame({
               serial,
-              timestamp: Math.floor(Date.now() / 1000),
-              data: png.toString('base64'),
+              timestamp: Date.now(),
+              width: 0,
+              height: 0,
+              data: png,
               mimeType: 'image/png',
             });
           }
@@ -190,15 +247,55 @@ export class AdbMirrorManager {
     const startPipeline = (resolve: (n: number) => void) => {
       if (!state.active) return resolve(0);
       let framesSent = 0;
+      const { fps, width, height, bitRate, qscale } = state.profile;
       const adbProc = spawn(
         adbBin,
-        ['-s', target, 'exec-out', 'screenrecord', '--output-format=h264', '--bit-rate', '2000000', '--size', '640x360', '--time-limit', '180', '-'],
+        [
+          '-s',
+          target,
+          'exec-out',
+          'screenrecord',
+          '--output-format=h264',
+          '--bit-rate',
+          String(bitRate),
+          '--size',
+          `${width}x${height}`,
+          '--time-limit',
+          '180',
+          '-',
+        ],
         { stdio: ['ignore', 'pipe', 'ignore'] },
       );
       // raw h264 파이프 입력에 -fflags nobuffer 를 쓰면 출력이 0바이트가 되므로 금지
       const ffProc = spawn(
         ffmpegBin,
-        ['-hide_banner', '-loglevel', 'error', '-flags', 'low_delay', '-probesize', '65536', '-analyzeduration', '0', '-f', 'h264', '-i', 'pipe:0', '-an', '-vf', 'fps=15', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '6', '-flush_packets', '1', 'pipe:1'],
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-flags',
+          'low_delay',
+          '-probesize',
+          '65536',
+          '-analyzeduration',
+          '0',
+          '-f',
+          'h264',
+          '-i',
+          'pipe:0',
+          '-an',
+          '-vf',
+          `fps=${fps}`,
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          '-q:v',
+          String(qscale),
+          '-flush_packets',
+          '1',
+          'pipe:1',
+        ],
         { stdio: ['pipe', 'pipe', 'ignore'] },
       );
       state.procs.push(adbProc, ffProc);
@@ -207,28 +304,30 @@ export class AdbMirrorManager {
       ffProc.stdout.on('error', () => {});
       adbProc.stdout.pipe(ffProc.stdin);
 
-      let buf = Buffer.alloc(0);
+      let buf: Buffer = Buffer.alloc(0);
       ffProc.stdout.on('data', (chunk: Buffer) => {
         if (!state.active) return;
-        buf = Buffer.concat([buf, chunk]);
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
         while (true) {
-          const soi = buf.indexOf(Buffer.from([0xff, 0xd8]));
+          const soi = buf.indexOf(JPEG_SOI);
           if (soi === -1) {
             buf = Buffer.alloc(0);
             break;
           }
-          const eoi = buf.indexOf(Buffer.from([0xff, 0xd9]), soi + 2);
+          const eoi = buf.indexOf(JPEG_EOI, soi + 2);
           if (eoi === -1) {
             if (soi > 0) buf = buf.subarray(soi);
             break;
           }
-          const jpeg = buf.subarray(soi, eoi + 2);
+          const jpeg = Buffer.from(buf.subarray(soi, eoi + 2));
           buf = buf.subarray(eoi + 2);
           framesSent++;
           this.onFrame({
             serial,
-            timestamp: Math.floor(Date.now() / 1000),
-            data: jpeg.toString('base64'),
+            timestamp: Date.now(),
+            width,
+            height,
+            data: jpeg,
             mimeType: 'image/jpeg',
           });
         }

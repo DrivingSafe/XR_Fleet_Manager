@@ -1,5 +1,7 @@
 export interface DeviceFrame {
-  data: string;
+  /** 렌더링 가능한 이미지 URL (blob: 또는 data: URL) */
+  src: string;
+  isObjectUrl?: boolean;
   mimeType?: 'image/jpeg' | 'image/png';
   width: number;
   height: number;
@@ -8,6 +10,15 @@ export interface DeviceFrame {
 }
 
 type Listener = () => void;
+
+function revokeLater(url: string, delayMs = 2_000): void {
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  if (delayMs <= 0) {
+    URL.revokeObjectURL(url);
+    return;
+  }
+  window.setTimeout(() => URL.revokeObjectURL(url), delayMs);
+}
 
 /**
  * 프레임 수신 폭주 시 전체 대시보드 재렌더를 막기 위한 외부 스토어.
@@ -19,9 +30,48 @@ export class FrameStore {
   private readonly listeners = new Map<string, Set<Listener>>();
   private scheduled = false;
 
-  set(serial: string, frame: Omit<DeviceFrame, 'receivedAt'>): void {
+  set(
+    serial: string,
+    frame: { data: string; mimeType?: 'image/jpeg' | 'image/png'; width: number; height: number; timestamp: number },
+  ): void {
     if (typeof document !== 'undefined' && document.hidden) return;
-    this.pending.set(serial, { ...frame, receivedAt: Date.now() });
+    const mime = frame.mimeType ?? 'image/jpeg';
+    this.enqueue(serial, {
+      src: `data:${mime};base64,${frame.data}`,
+      isObjectUrl: false,
+      mimeType: mime,
+      width: frame.width,
+      height: frame.height,
+      timestamp: frame.timestamp,
+      receivedAt: Date.now(),
+    });
+  }
+
+  setBinary(
+    serial: string,
+    bytes: Uint8Array,
+    mimeType: 'image/jpeg' | 'image/png',
+    width: number,
+    height: number,
+    timestamp: number,
+  ): void {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeType }));
+    this.enqueue(serial, {
+      src: url,
+      isObjectUrl: true,
+      mimeType,
+      width,
+      height,
+      timestamp,
+      receivedAt: Date.now(),
+    });
+  }
+
+  private enqueue(serial: string, next: DeviceFrame): void {
+    const superseded = this.pending.get(serial);
+    if (superseded?.isObjectUrl) revokeLater(superseded.src, 0);
+    this.pending.set(serial, next);
     if (this.scheduled) return;
     this.scheduled = true;
     const flush = () => {
@@ -30,7 +80,9 @@ export class FrameStore {
       const batch = [...this.pending.entries()];
       this.pending.clear();
       for (const [s, f] of batch) {
+        const prev = this.frames.get(s);
         this.frames.set(s, f);
+        if (prev?.isObjectUrl) revokeLater(prev.src, 2_000);
         this.emit(s);
       }
     };
@@ -47,11 +99,23 @@ export class FrameStore {
 
   clear(serial?: string): void {
     if (serial) {
+      const pend = this.pending.get(serial);
+      if (pend?.isObjectUrl) revokeLater(pend.src, 0);
       this.pending.delete(serial);
-      if (this.frames.delete(serial)) this.emit(serial);
+      const prev = this.frames.get(serial);
+      if (this.frames.delete(serial)) {
+        if (prev?.isObjectUrl) revokeLater(prev.src, 200);
+        this.emit(serial);
+      }
       return;
     }
     const keys = new Set([...this.frames.keys(), ...this.pending.keys()]);
+    for (const f of this.pending.values()) {
+      if (f.isObjectUrl) revokeLater(f.src, 0);
+    }
+    for (const f of this.frames.values()) {
+      if (f.isObjectUrl) revokeLater(f.src, 200);
+    }
     this.pending.clear();
     this.frames.clear();
     for (const k of keys) this.emit(k);

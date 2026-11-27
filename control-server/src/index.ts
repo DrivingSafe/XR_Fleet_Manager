@@ -31,19 +31,45 @@ const adb = new AdbBackupExecutor({
 const router = new CommandRouter(registry, adb, { log }, profiles);
 const wirelessAdb = new WirelessAdbManager(log);
 wirelessAdb.startAutoWireless();
+const BINARY_FRAME_MAGIC = 0x01;
+const BINARY_HEADER_FIXED_BYTES = 15; // magic(1) + mime(1) + serialLen(1) + width(2) + height(2) + timestamp(8)
+
+function encodeBinaryFrame(
+  serial: string,
+  timestamp: number,
+  width: number,
+  height: number,
+  mimeType: 'image/jpeg' | 'image/png',
+  payload: Buffer,
+): Buffer {
+  const serialBuf = Buffer.from(serial, 'utf8');
+  const serialLen = Math.min(255, serialBuf.length);
+  const out = Buffer.allocUnsafe(BINARY_HEADER_FIXED_BYTES + serialLen + payload.length);
+  out[0] = BINARY_FRAME_MAGIC;
+  out[1] = mimeType === 'image/png' ? 1 : 0;
+  out[2] = serialLen;
+  out.writeUInt16BE(Math.max(0, Math.min(65535, width)), 3);
+  out.writeUInt16BE(Math.max(0, Math.min(65535, height)), 5);
+  out.writeDoubleBE(timestamp, 7);
+  serialBuf.copy(out, BINARY_HEADER_FIXED_BYTES, 0, serialLen);
+  payload.copy(out, BINARY_HEADER_FIXED_BYTES + serialLen);
+  return out;
+}
+
+function parseBinaryFrameSerial(buf: Buffer): string | null {
+  if (buf.length < BINARY_HEADER_FIXED_BYTES || buf[0] !== BINARY_FRAME_MAGIC) return null;
+  const serialLen = buf[2];
+  if (serialLen === 0 || buf.length <= BINARY_HEADER_FIXED_BYTES + serialLen) return null;
+  return buf.toString('utf8', BINARY_HEADER_FIXED_BYTES, BINARY_HEADER_FIXED_BYTES + serialLen);
+}
+
 const adbMirror = new AdbMirrorManager(
   adb,
   (f) => {
     if (dashboards.size === 0) return;
-    pushFrameToDashboards({
-      type: 'DEVICE_FRAME',
-      serial: f.serial,
-      timestamp: f.timestamp,
-      width: 0,
-      height: 0,
-      mimeType: f.mimeType,
-      data: f.data,
-    });
+    pushBinaryFrameToDashboards(
+      encodeBinaryFrame(f.serial, f.timestamp, f.width, f.height, f.mimeType, f.data),
+    );
   },
   log,
 );
@@ -57,7 +83,7 @@ const wss = new WebSocketServer({ port: WS_PORT });
 const dashboards = new Set<WebSocket>();
 const alive = new WeakMap<WebSocket, boolean>();
 
-const FRAME_BACKPRESSURE_BYTES = 512 * 1024;
+const FRAME_BACKPRESSURE_BYTES = 256 * 1024;
 
 function pushToDashboards(msg: DashboardMessage): void {
   const text = JSON.stringify(msg);
@@ -66,11 +92,10 @@ function pushToDashboards(msg: DashboardMessage): void {
   }
 }
 
-function pushFrameToDashboards(msg: DashboardMessage): void {
-  const text = JSON.stringify(msg);
+function pushBinaryFrameToDashboards(packet: Buffer): void {
   for (const ws of dashboards) {
     if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < FRAME_BACKPRESSURE_BYTES) {
-      ws.send(text);
+      ws.send(packet, { binary: true });
     }
   }
 }
@@ -116,7 +141,21 @@ wss.on('connection', (ws, req) => {
   }
 
   log(`[ws] agent socket opened from ${req.socket.remoteAddress}`);
-  ws.on('message', (data) => {
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) {
+      const buf = Buffer.isBuffer(data)
+        ? data
+        : Array.isArray(data)
+          ? Buffer.concat(data)
+          : Buffer.from(data);
+      const serial = parseBinaryFrameSerial(buf);
+      if (!serial) return;
+      adbMirror.stop(serial);
+      if (dashboards.size > 0) {
+        pushBinaryFrameToDashboards(buf);
+      }
+      return;
+    }
     const msg = parseAgentMessage(data.toString());
     if (!msg) {
       log('[ws] invalid agent message dropped');
@@ -127,14 +166,10 @@ wss.on('connection', (ws, req) => {
     } else if (msg.type === 'FRAME') {
       adbMirror.stop(msg.serial);
       if (dashboards.size > 0) {
-        pushFrameToDashboards({
-          type: 'DEVICE_FRAME',
-          serial: msg.serial,
-          timestamp: msg.timestamp,
-          width: msg.width,
-          height: msg.height,
-          data: msg.data,
-        });
+        const jpeg = Buffer.from(msg.data, 'base64');
+        pushBinaryFrameToDashboards(
+          encodeBinaryFrame(msg.serial, msg.timestamp, msg.width, msg.height, 'image/jpeg', jpeg),
+        );
       }
     } else {
       log(`[ws] ACK ${msg.serial} ${msg.action} ${msg.status}: ${msg.message}`);
@@ -300,7 +335,14 @@ app.post('/api/commands', async (req, res) => {
     const fallback = targets.filter(
       (d) => !succeeded.has(d.serial) && profiles.get(d.deviceType).capabilities.mirror,
     );
-    if (fallback.length > 0) adbMirror.syncDevices(fallback, true);
+    if (fallback.length > 0) {
+      adbMirror.syncDevices(fallback, true, {
+        fps: body.params?.fps,
+        width: body.params?.width,
+        height: body.params?.height,
+        quality: body.params?.quality,
+      });
+    }
   }
   pushToDashboards({ type: 'COMMAND_RESULT', action: body.action, results });
   const failed = results.filter((r) => !r.success).length;
