@@ -4,19 +4,46 @@ import StatusChip from './StatusChip';
 interface Props {
   group: DeviceGroup;
   selected: Set<string>;
+  columns?: number;
   minTilePx?: number;
+  gapPx?: number;
+  hideHeader?: boolean;
   onSelectGroup: (serials: string[], select: boolean) => void;
   children: React.ReactNode;
 }
 
-export default function GroupSection({ group, selected, minTilePx = 250, onSelectGroup, children }: Props) {
+export default function GroupSection({
+  group,
+  selected,
+  columns,
+  minTilePx = 250,
+  gapPx = 12,
+  hideHeader = false,
+  onSelectGroup,
+  children,
+}: Props) {
   const serials = group.devices.map((d) => d.serial);
   const onlineCount = group.devices.filter((d) => d.status === 'ONLINE').length;
   const selectedCount = serials.filter((s) => selected.has(s)).length;
   const allSelected = serials.length > 0 && selectedCount === serials.length;
 
+  const gridStyle: React.CSSProperties = {
+    gap: `${gapPx}px`,
+    gridTemplateColumns: columns
+      ? `repeat(${columns}, minmax(0, 1fr))`
+      : `repeat(auto-fill, minmax(${minTilePx}px, 1fr))`,
+  };
+
+  if (hideHeader) {
+    return (
+      <div className="grid" style={gridStyle}>
+        {children}
+      </div>
+    );
+  }
+
   return (
-    <section className="flex flex-col gap-2.5">
+    <section className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-semibold text-slate-200">{group.label}</h2>
         {!group.verified && <StatusChip label="미검증" tone="warn" />}
@@ -31,10 +58,7 @@ export default function GroupSection({ group, selected, minTilePx = 250, onSelec
           {allSelected ? '그룹 선택 해제' : '그룹 전체 선택'}
         </button>
       </div>
-      <div
-        className="grid gap-3"
-        style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${minTilePx}px, 1fr))` }}
-      >
+      <div className="grid" style={gridStyle}>
         {children}
       </div>
     </section>

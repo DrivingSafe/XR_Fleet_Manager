@@ -20,26 +20,39 @@ export interface WirelessAdbStatus {
   wirelessDevices: AdbWirelessDevice[];
 }
 
-export function useAdbStatus(apiUrl: string, connected: boolean, intervalMs = 5_000) {
+export function useAdbStatus(apiUrl: string, connected: boolean, intervalMs = 12_000) {
   const [status, setStatus] = useState<WirelessAdbStatus | null>(null);
 
-  const refresh = useCallback(async () => {
-    if (!connected) return;
-    try {
-      const res = await fetch(`${apiUrl}/api/adb/status`);
-      if (!res.ok) return;
-      const data = (await res.json()) as WirelessAdbStatus;
-      setStatus(data);
-    } catch {
-      /* ignore */
-    }
-  }, [apiUrl, connected]);
+  const refresh = useCallback(
+    async (force = false) => {
+      if (!connected) return;
+      try {
+        const res = await fetch(`${apiUrl}/api/adb/status${force ? '?force=1' : ''}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as WirelessAdbStatus;
+        setStatus(data);
+      } catch {
+        /* ignore */
+      }
+    },
+    [apiUrl, connected],
+  );
 
   useEffect(() => {
     if (!connected) return;
     void refresh();
-    const t = window.setInterval(() => void refresh(), intervalMs);
-    return () => window.clearInterval(t);
+    const t = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refresh();
+    }, intervalMs);
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && !document.hidden) void refresh();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [connected, intervalMs, refresh]);
 
   const byIp = useMemo(() => {

@@ -81,10 +81,13 @@ export class WirelessAdbManager {
   private autoBusy = false;
   private readonly autoDone = new Set<string>();
   private readonly autoRetryAfter = new Map<string, number>();
+  private cachedStatus: WirelessAdbStatus | null = null;
+  private cachedStatusAt = 0;
+  private statusInFlight: Promise<WirelessAdbStatus> | null = null;
 
   constructor(private readonly log: (msg: string) => void = () => undefined) {}
 
-  startAutoWireless(intervalMs = 4_000): void {
+  startAutoWireless(intervalMs = 8_000): void {
     if (this.autoTimer) return;
     this.autoTimer = setInterval(() => void this.autoTick(), intervalMs);
     this.autoTimer.unref();
@@ -134,7 +137,22 @@ export class WirelessAdbManager {
     return `${stdout}\n${stderr}`.trim();
   }
 
-  async getStatus(): Promise<WirelessAdbStatus> {
+  async getStatus(force = false): Promise<WirelessAdbStatus> {
+    const now = Date.now();
+    if (!force && this.cachedStatus && now - this.cachedStatusAt < 3_000) {
+      return this.cachedStatus;
+    }
+    if (!force && this.statusInFlight) {
+      return this.statusInFlight;
+    }
+    const p = this.fetchStatusUncached().finally(() => {
+      if (this.statusInFlight === p) this.statusInFlight = null;
+    });
+    this.statusInFlight = p;
+    return p;
+  }
+
+  private async fetchStatusUncached(): Promise<WirelessAdbStatus> {
     const adb = this.adbBin();
     const scrcpy = resolveScrcpyBin();
     const ffmpeg = resolveFfmpegBin();
@@ -170,11 +188,14 @@ export class WirelessAdbManager {
       /* adb 미설치 또는 미실행 시 빈 목록 */
     }
 
-    return { tools, usbDevices, wirelessDevices };
+    const res = { tools, usbDevices, wirelessDevices };
+    this.cachedStatus = res;
+    this.cachedStatusAt = Date.now();
+    return res;
   }
 
   async connectUsbWireless(requestedSerial?: string): Promise<ConnectResult> {
-    const status = await this.getStatus();
+    const status = await this.getStatus(true);
     if (status.usbDevices.length === 0) {
       return { ok: false, message: 'USB로 연결된 Quest가 없습니다. 케이블을 연결해 주세요.' };
     }
@@ -214,6 +235,13 @@ export class WirelessAdbManager {
         return { ok: false, serial, ip, target, message: `무선 연결 실패: ${connOut}` };
       }
 
+      if (process.env.AUTO_DISABLE_GUARDIAN !== '0') {
+        await this.runAdb(['-s', target, 'shell', 'setprop', 'debug.oculus.guardian_pause', '1'], 5_000).catch(
+          () => '',
+        );
+      }
+
+      this.cachedStatus = null;
       return {
         ok: true,
         serial,
@@ -248,6 +276,7 @@ export class WirelessAdbManager {
     this.stopPreview(target);
     try {
       const out = await this.runAdb(['disconnect', target], 8_000);
+      this.cachedStatus = null;
       return { ok: true, message: out || `disconnected ${target}` };
     } catch (e) {
       return { ok: false, message: e instanceof Error ? e.message : String(e) };

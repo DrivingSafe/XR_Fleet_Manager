@@ -26,6 +26,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.Settings
+import android.util.Base64
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -49,12 +50,18 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.Socket
+import java.net.URI
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import kotlin.random.Random
 
 /**
@@ -90,7 +97,10 @@ class AgentForegroundService :
         /** 프레임 송신 큐 상한 (192KB): 핫스팟 지연 시 제어 명령/텔레메트리 블로킹 방지 */
         private const val MAX_FRAME_QUEUE_BYTES = 196_608L
         private const val BINARY_FRAME_MAGIC: Byte = 0x01
-        private const val BINARY_MIME_JPEG: Byte = 0x00
+        private const val BINARY_FLAG_SINGLE_EYE = 0x02
+        private const val DISCOVERY_PORT = 29001
+        private const val DISCOVERY_REQ = "QUESTMDM_DISCOVER_V1"
+        private const val DISCOVERY_RES_PREFIX = "QUESTMDM_HERE "
 
         fun start(context: Context, action: String = ACTION_START) {
             val intent = Intent(context, AgentForegroundService::class.java).setAction(action)
@@ -121,8 +131,6 @@ class AgentForegroundService :
     private lateinit var windowManager: WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private var attentionOverlay: View? = null
-    private var keepAwakeAnchor: View? = null
-    private var sleepOverlay: View? = null
     @Volatile private var softSleeping = false
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -130,7 +138,18 @@ class AgentForegroundService :
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    private val noDelaySocketFactory = object : SocketFactory() {
+        override fun createSocket(): Socket = Socket().apply { tcpNoDelay = true }
+        override fun createSocket(host: String?, port: Int): Socket = Socket(host, port).apply { tcpNoDelay = true }
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            Socket(host, port, localHost, localPort).apply { tcpNoDelay = true }
+        override fun createSocket(host: InetAddress?, port: Int): Socket = Socket(host, port).apply { tcpNoDelay = true }
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            Socket(address, port, localAddress, localPort).apply { tcpNoDelay = true }
+    }
+
     private val okHttp: OkHttpClient = OkHttpClient.Builder()
+        .socketFactory(noDelaySocketFactory)
         .connectTimeout(5, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)      // WebSocket: 무제한 (ping 으로 생존 확인)
@@ -149,6 +168,7 @@ class AgentForegroundService :
     private var mirrorWidth = 640
     private var mirrorHeight = 360
     private var mirrorQuality = 50
+    private var mirrorStereo = false
     private var pendingMirrorReply: ((CommandResult) -> Unit)? = null
 
     @Volatile private var wsConnected = false
@@ -162,6 +182,14 @@ class AgentForegroundService :
 
     private val reconnectRunnable = Runnable {
         reconnectScheduled = false
+        if (reconnectAttempt >= 3) {
+            discoverServerUrl()?.let { found ->
+                if (found != config.serverUrl) {
+                    Log.i(TAG, "Auto-discovered new control server: ${config.serverUrl} → $found")
+                    config.serverUrl = found
+                }
+            }
+        }
         connect()
     }
 
@@ -179,6 +207,7 @@ class AgentForegroundService :
 
         startInForeground()
         acquireLocks()
+        restoreBrightnessIfStuck()
         syncPowerState()
 
         workerThread = HandlerThread("questmdm-agent").apply { start() }
@@ -186,8 +215,14 @@ class AgentForegroundService :
 
         kiosk = SoftKioskManager(this, worker, config, this)
         sdkServer = LocalSdkServer(Protocol.LOCAL_SDK_PORT, this)
-        screenCapture = ScreenCapture(this, this) {
-            wsConnected && (webSocket?.queueSize() ?: Long.MAX_VALUE) < MAX_FRAME_QUEUE_BYTES
+        val isQuestStereo = (config.deviceType ?: "QUEST").equals("QUEST", ignoreCase = true) ||
+            Build.MANUFACTURER.contains("Meta", ignoreCase = true) ||
+            Build.MANUFACTURER.contains("Oculus", ignoreCase = true)
+        screenCapture = ScreenCapture(this, config.serial, isQuestStereo, this) {
+            wsConnected &&
+                powerManager.isInteractive &&
+                !softSleeping &&
+                (webSocket?.queueSize() ?: Long.MAX_VALUE) < MAX_FRAME_QUEUE_BYTES
         }
 
         sdkServer.start()
@@ -267,8 +302,9 @@ class AgentForegroundService :
             }
         }
         if (wifiLock == null) {
-            @Suppress("DEPRECATION")
-            wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "QuestMdm:AgentWifi").apply {
+            // Android 10+(API 29+) 에서 WIFI_MODE_FULL_HIGH_PERF 는 동작하지 않는 구버전 상수이므로
+            // 실제 802.11 PS-Poll 절전 지연을 억제하는 WIFI_MODE_FULL_LOW_LATENCY 를 사용한다.
+            wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "QuestMdm:AgentWifi").apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -348,6 +384,13 @@ class AgentForegroundService :
         mirrorGen++
         mirrorDesired = false
         pendingMirrorReply = null
+        // 관제 서버와 연결이 끊긴 동안 오버레이나 암전 상태로 기기 조작이 막히지 않도록 즉시 복원
+        hideAttentionOverlay()
+        if (softSleeping) {
+            softSleeping = false
+            restoreBrightnessIfStuck()
+            syncPowerState()
+        }
         screenCapture.stop()
         sdkServer.setMirror(false, mirrorFps, mirrorWidth, mirrorHeight, mirrorQuality)
         scheduleReconnect()
@@ -390,21 +433,60 @@ class AgentForegroundService :
         return ws.send(json.toString())
     }
 
-    private fun sendBinaryFrame(width: Int, height: Int, jpegBytes: ByteArray, timestamp: Long): Boolean {
+    private fun discoverServerUrl(): String? {
+        val localIp = currentIpv4()
+        if (localIp == "0.0.0.0") return null
+        val targets = linkedSetOf("255.255.255.255")
+        val parts = localIp.split('.')
+        if (parts.size == 4) targets.add("${parts[0]}.${parts[1]}.${parts[2]}.255")
+
+        return try {
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                sock.soTimeout = 600
+                val reqBytes = DISCOVERY_REQ.toByteArray(Charsets.UTF_8)
+                for (host in targets) {
+                    runCatching {
+                        val addr = InetAddress.getByName(host)
+                        sock.send(DatagramPacket(reqBytes, reqBytes.size, addr, DISCOVERY_PORT))
+                    }
+                }
+                val buf = ByteArray(256)
+                val pkt = DatagramPacket(buf, buf.size)
+                sock.receive(pkt)
+                val reply = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                if (!reply.startsWith(DISCOVERY_RES_PREFIX)) return null
+                val candidate = reply.removePrefix(DISCOVERY_RES_PREFIX).trim()
+                val uri = URI(candidate)
+                if ((uri.scheme == "ws" || uri.scheme == "wss") && !uri.host.isNullOrBlank()) candidate else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sendBinaryFrame(
+        width: Int,
+        height: Int,
+        jpegBytes: ByteArray,
+        timestamp: Long,
+        singleEye: Boolean = false,
+    ): Boolean {
         val ws = webSocket ?: return false
         if (!wsConnected) return false
         val serialBytes = config.serial.toByteArray(Charsets.UTF_8)
         val serialLen = serialBytes.size.coerceAtMost(255)
+        val flags = (if (singleEye) BINARY_FLAG_SINGLE_EYE else 0).toByte()
         val buf = ByteBuffer.allocate(15 + serialLen + jpegBytes.size)
         buf.put(BINARY_FRAME_MAGIC)
-        buf.put(BINARY_MIME_JPEG)
+        buf.put(flags)
         buf.put(serialLen.toByte())
         buf.putShort(width.coerceIn(0, 65535).toShort())
         buf.putShort(height.coerceIn(0, 65535).toShort())
         buf.putDouble(timestamp.toDouble())
         buf.put(serialBytes, 0, serialLen)
         buf.put(jpegBytes)
-        return ws.send(ByteString.of(buf.array(), 0, buf.position()))
+        return ws.send(buf.array().toByteString(0, buf.position()))
     }
 
     // ═══════════════════════════════════════════ Telemetry
@@ -756,6 +838,7 @@ class AgentForegroundService :
         val width = (params.intOrNull("width") ?: 640).coerceIn(160, 1920)
         val height = (params.intOrNull("height") ?: 360).coerceIn(90, 1080)
         val quality = (params.intOrNull("quality") ?: 50).coerceIn(10, 95)
+        val stereo = params.booleanOrNull("stereo") ?: false
 
         val gen = ++mirrorGen
         pendingMirrorReply = null
@@ -772,9 +855,10 @@ class AgentForegroundService :
         mirrorWidth = width
         mirrorHeight = height
         mirrorQuality = quality
+        mirrorStereo = stereo
         pendingMirrorReply = reply
 
-        screenCapture.start(fps, width, height, quality)
+        screenCapture.start(fps, width, height, quality, stereo)
 
         worker.postDelayed({
             if (gen != mirrorGen) return@postDelayed
@@ -786,7 +870,7 @@ class AgentForegroundService :
                 pending(CommandResult.failed("screen capture unavailable; fallback required"))
                 worker.postDelayed({
                     if (gen == mirrorGen && mirrorDesired && wsConnected) {
-                        screenCapture.start(mirrorFps, mirrorWidth, mirrorHeight, mirrorQuality)
+                        screenCapture.start(mirrorFps, mirrorWidth, mirrorHeight, mirrorQuality, mirrorStereo)
                     }
                 }, 6_000L)
             }
@@ -839,7 +923,9 @@ class AgentForegroundService :
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                 PixelFormat.TRANSLUCENT,
             )
             runCatching {
@@ -862,14 +948,15 @@ class AgentForegroundService :
     }
 
     /**
-     * SLEEP: OS 깊은 슬립 대신 화면 백라이트 최저 + 검정 오버레이로 절전 대기.
-     * Quest 3S 에서 OS 슬립 복귀 시 센서 확인 팝업이 뜨는 현상을 방지한다.
+     * SLEEP: OS 깊은 슬립 대신 시스템 백라이트 최저(0) + SCREEN_DIM_WAKE_LOCK 으로 절전 대기.
+     * Quest 3/3S Horizon OS 에서 TYPE_APPLICATION_OVERLAY 상시 창이 vrshell(유니버설 메뉴) 포커스를
+     * 가로막아 손만 보이고 메뉴가 안 뜨는 현상을 방지하기 위해 오버레이 창을 사용하지 않는다.
      */
     private fun doSleep(): CommandResult {
-        if (!Settings.canDrawOverlays(this)) {
-            return CommandResult.unsupported("SYSTEM_ALERT_WINDOW not granted; fallback required")
+        if (!Settings.System.canWrite(this)) {
+            return CommandResult.unsupported("WRITE_SETTINGS not granted; fallback required")
         }
-        if (!softSleeping && Settings.System.canWrite(this)) {
+        if (!softSleeping) {
             val cur = runCatching {
                 Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, -1)
             }.getOrDefault(-1)
@@ -878,16 +965,14 @@ class AgentForegroundService :
             }
         }
         softSleeping = true
-        if (Settings.System.canWrite(this)) {
-            Settings.System.putInt(
-                contentResolver,
-                Settings.System.SCREEN_BRIGHTNESS_MODE,
-                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
-            )
-            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 0)
-        }
+        Settings.System.putInt(
+            contentResolver,
+            Settings.System.SCREEN_BRIGHTNESS_MODE,
+            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+        )
+        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 0)
         syncPowerState()
-        return CommandResult.success("소프트 절전(암전) 전환 완료")
+        return CommandResult.success("소프트 절전(백라이트 최저) 전환 완료")
     }
 
     /** SET_KEEP_AWAKE: 상시 화면 유지 ON/OFF */
@@ -947,9 +1032,33 @@ class AgentForegroundService :
         }
     }
 
+    private fun restoreBrightnessIfStuck() {
+        if (!Settings.System.canWrite(this)) return
+        val cur = runCatching {
+            Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, -1)
+        }.getOrDefault(-1)
+        val saved = config.savedBrightnessBeforeSleep
+        val restoreRaw = when {
+            saved in 15..255 -> saved
+            cur in 0..14 -> 180
+            else -> -1
+        }
+        if (restoreRaw >= 0) {
+            Settings.System.putInt(
+                contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+            )
+            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, restoreRaw)
+        }
+        config.savedBrightnessBeforeSleep = -1
+    }
+
     @Suppress("DEPRECATION")
     @SuppressLint("WakelockTimeout")
     private fun syncPowerState() {
+        // Quest Horizon OS 에서 상시 TYPE_APPLICATION_OVERLAY 창을 띄우면 vrshell 메뉴가 차단되므로
+        // 오버레이 없이 순수 SCREEN_DIM_WAKE_LOCK 만으로 슬립 방지를 유지한다.
         val needLock = config.keepAwake || softSleeping
         if (needLock) {
             if (keepAwakeLock == null) {
@@ -962,69 +1071,10 @@ class AgentForegroundService :
             runCatching { keepAwakeLock?.takeIf { it.isHeld }?.release() }
             keepAwakeLock = null
         }
-
-        mainHandler.post {
-            if (!Settings.canDrawOverlays(this)) return@post
-            if (softSleeping) {
-                removeViewSafe(keepAwakeAnchor)
-                keepAwakeAnchor = null
-                if (sleepOverlay == null) {
-                    val v = View(this).apply { setBackgroundColor(Color.BLACK) }
-                    val lp = WindowManager.LayoutParams(
-                        WindowManager.LayoutParams.MATCH_PARENT,
-                        WindowManager.LayoutParams.MATCH_PARENT,
-                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                        PixelFormat.OPAQUE,
-                    ).apply {
-                        screenBrightness = 0.0f
-                    }
-                    runCatching {
-                        windowManager.addView(v, lp)
-                        sleepOverlay = v
-                    }
-                }
-            } else {
-                removeViewSafe(sleepOverlay)
-                sleepOverlay = null
-                if (config.keepAwake) {
-                    if (keepAwakeAnchor == null) {
-                        val v = View(this).apply { setBackgroundColor(Color.TRANSPARENT) }
-                        val lp = WindowManager.LayoutParams(
-                            1,
-                            1,
-                            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-                            PixelFormat.TRANSLUCENT,
-                        )
-                        runCatching {
-                            windowManager.addView(v, lp)
-                            keepAwakeAnchor = v
-                        }
-                    }
-                } else {
-                    removeViewSafe(keepAwakeAnchor)
-                    keepAwakeAnchor = null
-                }
-            }
-        }
     }
 
     private fun clearPowerOverlays() {
-        mainHandler.post {
-            removeViewSafe(sleepOverlay)
-            sleepOverlay = null
-            removeViewSafe(keepAwakeAnchor)
-            keepAwakeAnchor = null
-        }
-    }
-
-    private fun removeViewSafe(v: View?) {
-        if (v != null) runCatching { windowManager.removeView(v) }
+        // 하위 호환 정리용 (상시 전원 오버레이는 더 이상 사용하지 않음)
     }
 
     // ═══════════════════════════════════════════ Listeners
@@ -1045,7 +1095,14 @@ class AgentForegroundService :
 
     override fun onSdkFrame(width: Int, height: Int, data: String, timestamp: Long) {
         worker.post {
-            if (wsConnected && (webSocket?.queueSize() ?: Long.MAX_VALUE) < MAX_FRAME_QUEUE_BYTES) {
+            if (!wsConnected || !powerManager.isInteractive || softSleeping) return@post
+            if ((webSocket?.queueSize() ?: Long.MAX_VALUE) >= MAX_FRAME_QUEUE_BYTES) return@post
+            val jpegBytes = runCatching { Base64.decode(data, Base64.DEFAULT) }.getOrNull()
+            if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                val tsMs = if (timestamp < 10_000_000_000L) timestamp * 1000L else timestamp
+                // Unity SDK Camera 캡처는 이미 단안 16:9 뷰이므로 singleEye=true 로 표시
+                sendBinaryFrame(width, height, jpegBytes, tsMs, singleEye = true)
+            } else {
                 send(Protocol.frame(config.serial, width, height, data, timestamp))
             }
         }
@@ -1071,10 +1128,10 @@ class AgentForegroundService :
         }
     }
 
-    override fun onFrame(width: Int, height: Int, jpegBytes: ByteArray, timestamp: Long) {
+    override fun onFrame(width: Int, height: Int, jpegBytes: ByteArray, timestamp: Long, singleEye: Boolean) {
         worker.post {
             if (wsConnected && mirrorDesired && (webSocket?.queueSize() ?: Long.MAX_VALUE) < MAX_FRAME_QUEUE_BYTES) {
-                sendBinaryFrame(width, height, jpegBytes, timestamp)
+                sendBinaryFrame(width, height, jpegBytes, timestamp, singleEye)
             }
         }
     }

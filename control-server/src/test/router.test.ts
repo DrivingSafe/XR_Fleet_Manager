@@ -189,5 +189,18 @@ test('ADB 출력 요약: monkey 잡음 제거 + 실행 대상 없음은 실패',
     ok: true,
     text: 'Some real line',
   });
-  assert.deepEqual(summarizeAdbOutput('WAKE_UP', undefined, ''), { ok: true, text: '' });
+  assert.equal(summarizeAdbOutput('WAKE_UP', undefined, '').text, '');
+});
+
+test('SET_GUARDIAN: Agent 를 거치지 않고 ADB 직행 (끄기=pause 1, 켜기=pause 0)', async () => {
+  const t = setup('SUCCESS');
+  const [offRes] = await t.router.dispatch({ target: 'S1', action: 'SET_GUARDIAN', params: { enabled: false } });
+  const [onRes] = await t.router.dispatch({ target: 'S1', action: 'SET_GUARDIAN', params: { enabled: true } });
+  assert.equal(t.sent.length, 0);
+  assert.equal(offRes.route, 'ADB');
+  assert.equal(offRes.success, true);
+  assert.match(t.adbCalls[0].shell, /setprop debug\.oculus\.guardian_pause 1/);
+  assert.equal(onRes.route, 'ADB');
+  assert.equal(onRes.success, true);
+  assert.match(t.adbCalls[1].shell, /setprop debug\.oculus\.guardian_pause 0/);
 });

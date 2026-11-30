@@ -114,6 +114,11 @@ export function warnReasons(d: DeviceSnapshot): string[] {
   const list: string[] = [];
   if (d.temperature >= TEMP_HOT) list.push(`온도 ${d.temperature.toFixed(1)}°C`);
   if (d.battery >= 0 && d.battery < 20 && !d.isCharging) list.push(`배터리 ${d.battery}%`);
+  if (d.wifiFreqMhz !== undefined && d.wifiFreqMhz > 0 && d.wifiFreqMhz < 3000) {
+    list.push('2.4GHz');
+  } else if (d.wifiLinkMbps !== undefined && d.wifiLinkMbps > 0 && d.wifiLinkMbps <= 54) {
+    list.push(`저속 ${d.wifiLinkMbps}Mbps`);
+  }
   if ((d.ramUsedPct ?? 0) >= 85) list.push(`메모리 ${d.ramUsedPct}%`);
   if (d.storageFreeGb !== undefined && d.storageFreeGb >= 0 && d.storageFreeGb < 5) {
     list.push(`저장공간 ${d.storageFreeGb.toFixed(1)}GB`);

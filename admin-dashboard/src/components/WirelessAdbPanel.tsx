@@ -5,7 +5,7 @@ interface Props {
   apiUrl: string;
   connected: boolean;
   status: WirelessAdbStatus | null;
-  onRefresh: () => Promise<void>;
+  onRefresh: (force?: boolean) => Promise<void>;
 }
 
 export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh }: Props) {
@@ -33,7 +33,7 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
       });
       const data = (await res.json()) as { ok: boolean; message: string };
       setMsg({ ok: data.ok, text: data.message });
-      await onRefresh();
+      await onRefresh(true);
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -53,7 +53,7 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
       });
       const data = (await res.json()) as { ok: boolean; message: string };
       setMsg({ ok: data.ok, text: data.message });
-      await onRefresh();
+      await onRefresh(true);
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -69,7 +69,7 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ target }),
       });
-      await onRefresh();
+      await onRefresh(true);
     } finally {
       setBusy(false);
     }
@@ -141,7 +141,7 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
             <button
               type="button"
               disabled={!connected}
-              onClick={() => void onRefresh()}
+              onClick={() => void onRefresh(true)}
               className="rounded-lg bg-slate-800 px-3 py-2 text-xs text-slate-300 ring-1 ring-slate-700 hover:bg-slate-700 disabled:opacity-40"
             >
               새로고침

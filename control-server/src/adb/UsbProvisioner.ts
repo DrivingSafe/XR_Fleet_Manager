@@ -5,10 +5,17 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { DeviceProfileRegistry } from '../devices/profiles';
 import { resolveAdbBin } from './AdbBackupExecutor';
+import type { WifiSecurity } from './HostWifi';
 
 const execFileAsync = promisify(execFile);
 
 const AGENT_PKG = 'com.questmdm.agent';
+
+export interface WifiSyncOptions {
+  ssid: string;
+  password?: string;
+  security?: WifiSecurity;
+}
 
 export interface ProvisionResult {
   ok: boolean;
@@ -16,7 +23,12 @@ export interface ProvisionResult {
   alias?: string;
   serverUrl?: string;
   deviceWifiIp?: string;
+  wifiSynced?: boolean;
   message: string;
+}
+
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 function resolveAgentApk(): string | null {
@@ -28,30 +40,43 @@ function resolveAgentApk(): string | null {
   return candidates.find((p) => fs.existsSync(p)) ?? null;
 }
 
-function listLanIps(): string[] {
+interface LanCandidate {
+  ip: string;
+  isHotspot: boolean;
+}
+
+function listLanIps(): LanCandidate[] {
   const nets = os.networkInterfaces();
-  const ips: string[] = [];
+  const candidates: LanCandidate[] = [];
   for (const [name, addrs] of Object.entries(nets)) {
     if (!addrs || /vEthernet|WSL|Loopback|VMware|VirtualBox/i.test(name)) continue;
+    const hotspotName = /로컬 영역 연결\s*\*|Local Area Connection\s*\*|Wi-Fi Direct|Mobile Hotspot/i.test(name);
     for (const a of addrs) {
       if (a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.')) {
-        ips.push(a.address);
+        const isHotspot = hotspotName || a.address.startsWith('192.168.137.');
+        candidates.push({ ip: a.address, isHotspot });
       }
     }
   }
-  return ips;
+  return candidates;
 }
 
-/** 기기 Wi-Fi IP와 같은 /24 대역의 PC IP가 있으면 최우선 선택 */
-function pickMatchingLanIp(deviceWifiIp?: string): string | null {
-  const ips = listLanIps();
-  if (ips.length === 0) return null;
+/**
+ * 1순위: 기기 Wi-Fi IP와 같은 /24 대역의 PC IP
+ * 2순위: Windows 모바일 핫스팟 어댑터 IP (예: 192.168.137.1 — 회사망 IP 오주입 방지)
+ * 3순위: 첫 번째 유효 사설 IP
+ */
+export function pickMatchingLanIp(deviceWifiIp?: string): string | null {
+  const list = listLanIps();
+  if (list.length === 0) return null;
   if (deviceWifiIp) {
     const prefix = deviceWifiIp.split('.').slice(0, 3).join('.') + '.';
-    const matched = ips.find((ip) => ip.startsWith(prefix));
-    if (matched) return matched;
+    const matched = list.find((c) => c.ip.startsWith(prefix));
+    if (matched) return matched.ip;
   }
-  return ips[0];
+  const hotspot = list.find((c) => c.isHotspot);
+  if (hotspot) return hotspot.ip;
+  return list[0].ip;
 }
 
 function escapeXml(s: string): string {
@@ -75,6 +100,97 @@ async function readDeviceWifiIp(adb: string, serial: string): Promise<string | u
     return m?.[1];
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * USB로 연결된 XR 기기의 Wi-Fi를 지정된 SSID/비밀번호로 즉시 연결한다.
+ * 폐쇄망 공유기에서도 '인터넷 없음' 팝업으로 연결이 풀리지 않도록 captive_portal_mode 0 을 함께 적용한다.
+ */
+export async function connectUsbDeviceWifi(
+  wifi: WifiSyncOptions,
+  requestedSerial?: string,
+): Promise<{ ok: boolean; serial?: string; deviceWifiIp?: string; message: string }> {
+  const ssid = wifi.ssid.trim();
+  if (!ssid) return { ok: false, message: 'Wi-Fi 이름(SSID)을 입력해 주세요.' };
+
+  const adb = resolveAdbBin() ?? 'adb';
+  let devicesOut: string;
+  try {
+    devicesOut = await runAdb(adb, ['devices'], 10_000);
+  } catch (e) {
+    return { ok: false, message: `adb 실행 실패: ${e instanceof Error ? e.message : String(e)}` };
+  }
+
+  const readySerials = devicesOut
+    .split(/\r?\n/)
+    .slice(1)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.includes(':') && /\sdevice$/.test(l))
+    .map((l) => l.split(/\s+/)[0]);
+
+  if (readySerials.length === 0) {
+    return { ok: false, message: 'USB로 연결되어 디버깅이 허용된 기기가 없습니다.' };
+  }
+
+  const serial = requestedSerial && readySerials.includes(requestedSerial) ? requestedSerial : readySerials[0];
+  const pass = wifi.password ?? '';
+  const sec: WifiSecurity = !pass ? 'open' : wifi.security ?? 'wpa2';
+
+  try {
+    await runAdb(adb, ['-s', serial, 'shell', 'svc', 'wifi', 'enable'], 5_000).catch(() => '');
+    await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'set-wifi-enabled', 'enabled'], 5_000).catch(() => '');
+    // 인터넷 없는 폐쇄망 공유기 연결 시 OS가 Wi-Fi 라우팅을 보류하지 않도록 설정
+    await runAdb(adb, ['-s', serial, 'shell', 'settings', 'put', 'global', 'captive_portal_mode', '0'], 5_000).catch(
+      () => '',
+    );
+
+    const buildConnectCmd = (mode: WifiSecurity) =>
+      mode === 'open'
+        ? `cmd wifi connect-network ${shQuote(ssid)} open`
+        : `cmd wifi connect-network ${shQuote(ssid)} ${mode} ${shQuote(pass)}`;
+
+    const cmdOut = await runAdb(adb, ['-s', serial, 'shell', buildConnectCmd(sec)], 10_000);
+    if (/failed|error|unknown/i.test(cmdOut) && sec === 'wpa2' && pass) {
+      await runAdb(adb, ['-s', serial, 'shell', buildConnectCmd('wpa3')], 10_000).catch(() => '');
+    }
+
+    // 새 Wi-Fi IP 할당까지 최대 12초 대기 (중간에 미할당이고 WPA2였으면 6초 시점에 WPA3 도 1회 보조 시도)
+    let fallbackTried = false;
+    for (let i = 0; i < 16; i++) {
+      await new Promise((r) => setTimeout(r, 750));
+      const statusOut = await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'status'], 5_000).catch(() => '');
+      const ip = await readDeviceWifiIp(adb, serial);
+      const connectedToTarget = statusOut.includes(`"${ssid}"`) || statusOut.includes(ssid);
+      if (ip && (connectedToTarget || i >= 4)) {
+        return {
+          ok: true,
+          serial,
+          deviceWifiIp: ip,
+          message: `HMD(${serial}) Wi-Fi가 '${ssid}' (${ip})에 연결되었습니다.`,
+        };
+      }
+      if (!fallbackTried && i === 7 && sec === 'wpa2' && pass) {
+        fallbackTried = true;
+        await runAdb(adb, ['-s', serial, 'shell', buildConnectCmd('wpa3')], 8_000).catch(() => '');
+      }
+    }
+
+    const lastIp = await readDeviceWifiIp(adb, serial);
+    return {
+      ok: Boolean(lastIp),
+      serial,
+      deviceWifiIp: lastIp,
+      message: lastIp
+        ? `Wi-Fi 연결 명령을 전송했습니다 (현재 IP: ${lastIp}). SSID '${ssid}' 비밀번호가 맞는지 확인해 주세요.`
+        : `'${ssid}' 연결 후 아직 IP를 받지 못했습니다. SSID/비밀번호 및 신호 범위를 확인해 주세요.`,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      serial,
+      message: `Wi-Fi 변경 중 오류: ${e instanceof Error ? e.message : String(e)}`,
+    };
   }
 }
 
@@ -109,6 +225,7 @@ export async function provisionUsbQuest(
   isAgentConnected: (serial: string) => boolean = () => true,
   profiles?: DeviceProfileRegistry,
   requestedSerial?: string,
+  wifi?: WifiSyncOptions,
 ): Promise<ProvisionResult> {
   const adb = resolveAdbBin() ?? 'adb';
   const apk = resolveAgentApk();
@@ -156,6 +273,17 @@ export async function provisionUsbQuest(
     readySerials.find((s) => !isAgentConnected(s)) ??
     readySerials[0];
 
+  let wifiSynced = false;
+  if (wifi?.ssid?.trim()) {
+    const wifiRes = await connectUsbDeviceWifi(wifi, serial);
+    wifiSynced = wifiRes.ok;
+  } else {
+    // Wi-Fi 변경 옵션이 없어도 폐쇄망 공유기 팝업 방지 설정은 기본 적용
+    await runAdb(adb, ['-s', serial, 'shell', 'settings', 'put', 'global', 'captive_portal_mode', '0'], 5_000).catch(
+      () => '',
+    );
+  }
+
   const deviceWifiIp = await readDeviceWifiIp(adb, serial);
   const ip = pickMatchingLanIp(deviceWifiIp);
   if (!ip) {
@@ -199,7 +327,7 @@ export async function provisionUsbQuest(
         '-s',
         serial,
         'shell',
-        'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000',
+        'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000; setprop debug.oculus.guardian_pause 1; b=$(settings get system screen_brightness 2>/dev/null); if [ "$b" -lt 20 ] 2>/dev/null; then settings put system screen_brightness 180; fi',
       ],
       5_000,
     ).catch(() => '');
@@ -284,7 +412,8 @@ export async function provisionUsbQuest(
         alias,
         serverUrl,
         deviceWifiIp,
-        message: `'${alias}' (${serial}) 등록 및 관제 서버 연결이 완료되었습니다! 이제 USB 케이블을 뽑으셔도 됩니다.`,
+        wifiSynced,
+        message: `'${alias}' (${serial})${wifiSynced ? ` · Wi-Fi(${wifi?.ssid.trim()}) 동기화` : ''} 등록 및 관제 서버 연결이 완료되었습니다! 이제 USB 케이블을 뽑으셔도 됩니다.`,
       };
     }
     await new Promise((r) => setTimeout(r, 500));

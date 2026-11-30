@@ -22,6 +22,8 @@ import java.io.ByteArrayOutputStream
  */
 class ScreenCapture(
     private val context: Context,
+    private val serial: String,
+    private val isStereoDisplay: Boolean,
     private val listener: Listener,
     private val canSendFrame: () -> Boolean,
 ) {
@@ -29,7 +31,7 @@ class ScreenCapture(
     interface Listener {
         fun onCaptureStarted(width: Int, height: Int, fps: Int)
         fun onCaptureFailed(reason: String)
-        fun onFrame(width: Int, height: Int, jpegBytes: ByteArray, timestamp: Long)
+        fun onFrame(width: Int, height: Int, jpegBytes: ByteArray, timestamp: Long, singleEye: Boolean)
     }
 
     companion object {
@@ -64,33 +66,41 @@ class ScreenCapture(
     private var targetQuality = 50
 
     @Volatile
+    private var targetStereo = false
+
+    @Volatile
     private var running = false
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var readerWidth = 0
+    private var readerHeight = 0
     private var reusableRawBitmap: Bitmap? = null
     private var reusableCroppedBitmap: Bitmap? = null
     private var reusableCroppedCanvas: Canvas? = null
     private val reusableOut = ByteArrayOutputStream(32 * 1024)
     private val cropRect = Rect()
+    private val phaseHash = serial.hashCode() and 0x7fffffff
     private var lastFrameAtMs = 0L
+    private var lastFrameSlot = -1L
     private var requestingPermission = false
 
-    fun start(fps: Int, width: Int, height: Int, quality: Int) {
+    fun start(fps: Int, width: Int, height: Int, quality: Int, stereo: Boolean = false) {
         activeInstance = this
-        val sizeChanged = width != targetWidth || height != targetHeight
+        val sizeChanged = width != readerWidth || height != readerHeight
         targetFps = fps.coerceIn(1, 30)
         targetWidth = width.coerceIn(160, 1920)
         targetHeight = height.coerceIn(90, 1080)
         targetQuality = quality.coerceIn(10, 95)
+        targetStereo = stereo
         running = true
 
         captureHandler.post {
             val proj = mediaProjection
             if (proj != null) {
-                if (virtualDisplay == null || imageReader == null || sizeChanged) {
-                    recreateSurface(proj)
+                if (imageReader == null || virtualDisplay == null || sizeChanged) {
+                    attachOrResizeSurface(proj)
                 }
                 listener.onCaptureStarted(targetWidth, targetHeight, targetFps)
                 return@post
@@ -102,12 +112,14 @@ class ScreenCapture(
         }
     }
 
+    /**
+     * 일시 중지: MediaProjection 동의 세션과 VirtualDisplay 는 유지한 채 Surface 만 분리해
+     * GPU/CPU 캡처 부하를 0으로 만들고, 재개 시 투명 Activity 호출 없이 즉시 복구한다.
+     */
     fun stop() {
         running = false
-        requestingPermission = false
         captureHandler.post {
-            releaseAll()
-            ScreenCaptureService.stop(context)
+            pauseSurface()
         }
     }
 
@@ -125,10 +137,6 @@ class ScreenCapture(
     private fun handlePermissionGranted(appCtx: Context, resultCode: Int, data: Intent) {
         captureHandler.post {
             requestingPermission = false
-            if (!running) {
-                ScreenCaptureService.stop(appCtx)
-                return@post
-            }
             try {
                 val mgr = appCtx.getSystemService(MediaProjectionManager::class.java)
                 val proj = mgr.getMediaProjection(resultCode, data)
@@ -148,8 +156,10 @@ class ScreenCapture(
                     }
                 }, captureHandler)
                 mediaProjection = proj
-                recreateSurface(proj)
-                listener.onCaptureStarted(targetWidth, targetHeight, targetFps)
+                if (running) {
+                    attachOrResizeSurface(proj)
+                    listener.onCaptureStarted(targetWidth, targetHeight, targetFps)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start MediaProjection", e)
                 releaseAll()
@@ -167,10 +177,15 @@ class ScreenCapture(
         }
     }
 
-    private fun recreateSurface(proj: MediaProjection) {
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
+    private fun pauseSurface() {
+        runCatching { virtualDisplay?.surface = null }
+        runCatching { imageReader?.close() }
+        imageReader = null
+    }
+
+    private fun attachOrResizeSurface(proj: MediaProjection) {
+        runCatching { virtualDisplay?.surface = null }
+        runCatching { imageReader?.close() }
         imageReader = null
 
         val w = targetWidth
@@ -181,9 +196,12 @@ class ScreenCapture(
             try {
                 if (!running) return@setOnImageAvailableListener
                 val now = System.currentTimeMillis()
-                val minInterval = (1000L / targetFps.coerceAtLeast(1))
-                if (now - lastFrameAtMs < minInterval) return@setOnImageAvailableListener
+                val minInterval = (1000L / targetFps.coerceAtLeast(1)).coerceAtLeast(1L)
+                // 다중 기기 동시 무선 전송 충돌(CSMA 버스트) 방지를 위해 시리얼 해시만큼 슬롯 위상을 분산
+                val slot = (now + (phaseHash % minInterval)) / minInterval
+                if (slot == lastFrameSlot || now - lastFrameAtMs < minInterval / 2) return@setOnImageAvailableListener
                 if (!canSendFrame()) return@setOnImageAvailableListener
+                lastFrameSlot = slot
                 lastFrameAtMs = now
 
                 val plane = image.planes[0]
@@ -201,15 +219,18 @@ class ScreenCapture(
                 }
                 rawBitmap.copyPixelsFromBuffer(buffer)
 
-                val finalBitmap = if (rawWidth != w) {
+                val cropSingleEye = isStereoDisplay && !targetStereo
+                val outWidth = if (cropSingleEye) (w / 2).coerceAtLeast(80) else w
+
+                val finalBitmap = if (rawWidth != outWidth) {
                     var cropped = reusableCroppedBitmap
-                    if (cropped == null || cropped.isRecycled || cropped.width != w || cropped.height != h) {
+                    if (cropped == null || cropped.isRecycled || cropped.width != outWidth || cropped.height != h) {
                         runCatching { cropped?.recycle() }
-                        cropped = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        cropped = Bitmap.createBitmap(outWidth, h, Bitmap.Config.ARGB_8888)
                         reusableCroppedBitmap = cropped
                         reusableCroppedCanvas = Canvas(cropped)
                     }
-                    cropRect.set(0, 0, w, h)
+                    cropRect.set(0, 0, outWidth, h)
                     reusableCroppedCanvas?.drawBitmap(rawBitmap, cropRect, cropRect, null)
                     cropped
                 } else {
@@ -218,7 +239,7 @@ class ScreenCapture(
 
                 reusableOut.reset()
                 finalBitmap.compress(Bitmap.CompressFormat.JPEG, targetQuality, reusableOut)
-                listener.onFrame(w, h, reusableOut.toByteArray(), now)
+                listener.onFrame(outWidth, h, reusableOut.toByteArray(), now, cropSingleEye)
             } catch (e: Exception) {
                 Log.w(TAG, "Frame encode failed: ${e.message}")
             } finally {
@@ -227,16 +248,25 @@ class ScreenCapture(
         }, captureHandler)
 
         imageReader = reader
-        virtualDisplay = proj.createVirtualDisplay(
-            "QMdmMirror",
-            w,
-            h,
-            VIRTUAL_DISPLAY_DPI,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            captureHandler,
-        )
+        readerWidth = w
+        readerHeight = h
+
+        val vd = virtualDisplay
+        if (vd != null) {
+            vd.resize(w, h, VIRTUAL_DISPLAY_DPI)
+            vd.surface = reader.surface
+        } else {
+            virtualDisplay = proj.createVirtualDisplay(
+                "QMdmMirror",
+                w,
+                h,
+                VIRTUAL_DISPLAY_DPI,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                captureHandler,
+            )
+        }
     }
 
     private fun releaseAll() {

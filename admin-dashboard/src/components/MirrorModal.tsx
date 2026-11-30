@@ -7,6 +7,7 @@ interface Props {
   device: DeviceSnapshot;
   frameStore: FrameStore;
   initialFrameMode?: FrameViewMode;
+  inspectParams?: { fps: number; width: number; height: number; quality: number };
   busy: boolean;
   onSend: (req: Omit<CommandRequest, 'target'>) => void;
   onClose: () => void;
@@ -23,6 +24,7 @@ export default function MirrorModal({
   device: d,
   frameStore,
   initialFrameMode = 'crop',
+  inspectParams,
   busy,
   onSend,
   onClose,
@@ -83,7 +85,14 @@ export default function MirrorModal({
                 <button
                   key={m}
                   type="button"
-                  onClick={() => setFrameMode(m)}
+                  onClick={() => {
+                    const prevStereo = frameMode === 'blend' || frameMode === 'sbs';
+                    const nextStereo = m === 'blend' || m === 'sbs';
+                    setFrameMode(m);
+                    if (prevStereo !== nextStereo && inspectParams) {
+                      onSend({ action: 'SET_MIRROR', params: { enabled: true, ...inspectParams, stereo: nextStereo } });
+                    }
+                  }}
                   className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
                     frameMode === m ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
                   }`}

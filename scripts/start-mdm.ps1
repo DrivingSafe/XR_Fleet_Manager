@@ -7,12 +7,61 @@
   4) 포트 8080 점유 확인 후 control-server + admin-dashboard 실행 (-Background 시 창 없이 logs/ 저장)
 #>
 param(
-    [switch]$Background
+    [switch]$Background,
+    [switch]$Dev,
+    [switch]$Pull,
+    [switch]$Setup
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $ToolsDir = Join-Path $Root "prebuilt\tools"
+$ToolsCacheFile = Join-Path $ToolsDir ".tools-cache.json"
 $LogsDir = Join-Path $Root "logs"
+
+function Test-InternetHost($hostname, $timeoutMs = 1200) {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $tcp.BeginConnect($hostname, 443, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($timeoutMs, $false)) { return $false }
+        $tcp.EndConnect($iar)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        $tcp.Close()
+    }
+}
+
+function Test-LocalHttpOk($url) {
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Proxy = $null
+        $req.Method = "GET"
+        $req.Timeout = 1000
+        $req.ReadWriteTimeout = 1000
+        $res = [System.Net.HttpWebResponse]$req.GetResponse()
+        $ok = ([int]$res.StatusCode -ge 200 -and [int]$res.StatusCode -lt 400)
+        $res.Close()
+        return $ok
+    } catch {
+        return $false
+    }
+}
+
+function Wait-DashboardReady($timeoutSec = 30) {
+    Write-Host -NoNewline "  -> 서버 및 웹 대시보드 부팅 대기 중" -ForegroundColor Yellow
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if ((Test-LocalHttpOk "http://127.0.0.1:3000/api/health") -and (Test-LocalHttpOk "http://127.0.0.1:5173/")) {
+            Write-Host " 준비 완료!" -ForegroundColor Green
+            return $true
+        }
+        Write-Host -NoNewline "." -ForegroundColor Yellow
+        Start-Sleep -Milliseconds 250
+    }
+    Write-Host " (시간 초과 — 브라우저를 엽니다)" -ForegroundColor DarkYellow
+    return $false
+}
 
 function Find-Exe($name, $extraPaths) {
     $cmd = Get-Command $name -ErrorAction SilentlyContinue
@@ -24,6 +73,22 @@ function Find-Exe($name, $extraPaths) {
 }
 
 function Ensure-ScrcpyAndAdb {
+    # 1) 캐시된 도구 경로가 유효하면 디스크 스캔/네트워크 요청 없이 즉시 반환 (-Setup 시에만 재탐색/재다운로드)
+    if (-not $Setup -and (Test-Path $ToolsCacheFile)) {
+        try {
+            $cached = Get-Content $ToolsCacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $cAdb = if ($cached.adb -and (Test-Path $cached.adb)) { $cached.adb } else { $null }
+            $cScrcpy = if ($cached.scrcpy -and (Test-Path $cached.scrcpy)) { $cached.scrcpy } else { $null }
+            if ($cAdb -or $cached.checked) {
+                if ($cAdb) { Write-Host "  -> adb 캐시 확인됨: $cAdb" -ForegroundColor Green }
+                if ($cScrcpy) { Write-Host "  -> scrcpy 캐시 확인됨: $cScrcpy" -ForegroundColor Green }
+                return @{ adb = $cAdb; scrcpy = $cScrcpy }
+            }
+        } catch {
+            # 손상된 캐시 무시 후 재탐색
+        }
+    }
+
     $scrcpyDir = Join-Path $ToolsDir "scrcpy"
     $ptDir = Join-Path $ToolsDir "platform-tools"
 
@@ -41,51 +106,68 @@ function Ensure-ScrcpyAndAdb {
     $adbExe = Find-Exe "adb" $adbPaths
 
     if (-not $scrcpyExe) {
-        Write-Host "  -> scrcpy 미설치: 공식 Windows 버전 자동 다운로드 중..." -ForegroundColor Yellow
-        New-Item -ItemType Directory -Force -Path $scrcpyDir | Out-Null
-        $zipPath = Join-Path $ToolsDir "scrcpy-win64.zip"
-        try {
-            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/Genymobile/scrcpy/releases/latest" -Headers @{ "User-Agent" = "QuestMDM" }
-            $asset = $rel.assets | Where-Object { $_.name -match "^scrcpy-win64-.*\.zip$" } | Select-Object -First 1
-            if ($asset) {
-                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
-                $tmpExtract = Join-Path $ToolsDir "scrcpy-tmp"
-                if (Test-Path $tmpExtract) { Remove-Item $tmpExtract -Recurse -Force }
-                Expand-Archive -Path $zipPath -DestinationPath $tmpExtract -Force
-                $inner = Get-ChildItem $tmpExtract -Directory | Select-Object -First 1
-                if ($inner) {
-                    Copy-Item "$($inner.FullName)\*" $scrcpyDir -Recurse -Force
+        if (Test-InternetHost "api.github.com") {
+            Write-Host "  -> scrcpy 미설치: 최초 1회 자동 다운로드 시도 중 (타임아웃 8초)..." -ForegroundColor Yellow
+            New-Item -ItemType Directory -Force -Path $scrcpyDir | Out-Null
+            $zipPath = Join-Path $ToolsDir "scrcpy-win64.zip"
+            try {
+                $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/Genymobile/scrcpy/releases/latest" -Headers @{ "User-Agent" = "QuestMDM" } -TimeoutSec 8
+                $asset = $rel.assets | Where-Object { $_.name -match "^scrcpy-win64-.*\.zip$" } | Select-Object -First 1
+                if ($asset) {
+                    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 20
+                    $tmpExtract = Join-Path $ToolsDir "scrcpy-tmp"
+                    if (Test-Path $tmpExtract) { Remove-Item $tmpExtract -Recurse -Force }
+                    Expand-Archive -Path $zipPath -DestinationPath $tmpExtract -Force
+                    $inner = Get-ChildItem $tmpExtract -Directory | Select-Object -First 1
+                    if ($inner) {
+                        Copy-Item "$($inner.FullName)\*" $scrcpyDir -Recurse -Force
+                    }
+                    Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+                    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+                    $scrcpyExe = Join-Path $scrcpyDir "scrcpy.exe"
+                    if (-not $adbExe -and (Test-Path (Join-Path $scrcpyDir "adb.exe"))) {
+                        $adbExe = Join-Path $scrcpyDir "adb.exe"
+                    }
+                    Write-Host "  -> scrcpy 자동 구성 완료: $scrcpyExe" -ForegroundColor Green
                 }
-                Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
-                Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-                $scrcpyExe = Join-Path $scrcpyDir "scrcpy.exe"
-                if (-not $adbExe -and (Test-Path (Join-Path $scrcpyDir "adb.exe"))) {
-                    $adbExe = Join-Path $scrcpyDir "adb.exe"
-                }
-                Write-Host "  -> scrcpy 자동 구성 완료: $scrcpyExe" -ForegroundColor Green
+            } catch {
+                Write-Host "  -> scrcpy 다운로드 건너뜀 (사내망 차단/오프라인 — 다음 실행부터 재시도 안 함)" -ForegroundColor DarkYellow
             }
-        } catch {
-            Write-Host "  -> scrcpy 자동 다운로드 실패(네트워크 확인 필요): $($_.Exception.Message)" -ForegroundColor DarkYellow
+        } else {
+            Write-Host "  -> scrcpy 미설치 (오프라인 환경 — 다운로드 생략)" -ForegroundColor DarkGray
         }
     } else {
         Write-Host "  -> scrcpy 확인됨: $scrcpyExe" -ForegroundColor Green
     }
 
     if (-not $adbExe) {
-        Write-Host "  -> adb 미설치: Android platform-tools 자동 다운로드 중..." -ForegroundColor Yellow
-        New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
-        $ptZip = Join-Path $ToolsDir "platform-tools.zip"
-        try {
-            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip -UseBasicParsing
-            Expand-Archive -Path $ptZip -DestinationPath $ToolsDir -Force
-            Remove-Item $ptZip -Force -ErrorAction SilentlyContinue
-            $adbExe = Join-Path $ptDir "adb.exe"
-            Write-Host "  -> adb 자동 구성 완료: $adbExe" -ForegroundColor Green
-        } catch {
-            Write-Host "  -> adb 자동 다운로드 실패: $($_.Exception.Message)" -ForegroundColor DarkYellow
+        if (Test-InternetHost "dl.google.com") {
+            Write-Host "  -> adb 미설치: 최초 1회 Android platform-tools 다운로드 시도 중..." -ForegroundColor Yellow
+            New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
+            $ptZip = Join-Path $ToolsDir "platform-tools.zip"
+            try {
+                Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip -UseBasicParsing -TimeoutSec 20
+                Expand-Archive -Path $ptZip -DestinationPath $ToolsDir -Force
+                Remove-Item $ptZip -Force -ErrorAction SilentlyContinue
+                $adbExe = Join-Path $ptDir "adb.exe"
+                Write-Host "  -> adb 자동 구성 완료: $adbExe" -ForegroundColor Green
+            } catch {
+                Write-Host "  -> adb 자동 다운로드 실패: $($_.Exception.Message)" -ForegroundColor DarkYellow
+            }
+        } else {
+            Write-Host "  -> adb 미설치 (오프라인 환경 — 다운로드 생략)" -ForegroundColor DarkYellow
         }
     } else {
         Write-Host "  -> adb 확인됨: $adbExe" -ForegroundColor Green
+    }
+
+    try {
+        New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
+        @{ adb = $adbExe; scrcpy = $scrcpyExe; checked = $true } |
+            ConvertTo-Json |
+            Set-Content -Path $ToolsCacheFile -Encoding UTF8
+    } catch {
+        # 캐시 기록 실패 시 무시
     }
 
     return @{ adb = $adbExe; scrcpy = $scrcpyExe }
@@ -96,8 +178,8 @@ Write-Host "==============================================" -ForegroundColor Cya
 Write-Host "  Quest MDM 원격 관제 시스템 시작" -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
-# 1) Git 단방향 pull (있는 경우)
-if (Test-Path (Join-Path $Root ".git")) {
+# 1) Git 단방향 pull (-Pull 옵션 지정 시에만 수행하여 폐쇄망/핫스팟 시작 지연 방지)
+if ($Pull -and (Test-Path (Join-Path $Root ".git"))) {
     $git = Get-Command git -ErrorAction SilentlyContinue
     if ($git) {
         $remote = (& git -C $Root remote 2>$null)
@@ -110,6 +192,8 @@ if (Test-Path (Join-Path $Root ".git")) {
             }
         }
     }
+} else {
+    Write-Host "[1/5] 빠른 시작 모드 (원격 업데이트 시 -Pull 옵션 사용)" -ForegroundColor DarkGray
 }
 
 # 2) Node.js 확인 및 npm install (ffmpeg-static 포함)
@@ -141,17 +225,19 @@ if ($ffmpegOk) {
     Write-Host "  -> ffmpeg 미확인 (npm install 시 자동 구성됨)" -ForegroundColor DarkYellow
 }
 
-# 4) 포트 8080 점유 확인 (Agent 기본 포트가 8080이므로 항상 8080 사용)
-$port8080 = Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($port8080) {
-    $proc = Get-Process -Id $port8080.OwningProcess -ErrorAction SilentlyContinue
-    if ($proc -and $proc.ProcessName -eq 'node') {
-        Write-Host "  -> 기존 node 서버(PID $($proc.Id)) 종료 후 재시작..." -ForegroundColor Yellow
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 1
-    } else {
-        $pname = if ($proc) { "$($proc.ProcessName) (PID $($proc.Id))" } else { "PID $($port8080.OwningProcess)" }
-        throw "포트 8080이 다른 프로세스($pname)에 의해 점유되어 있습니다. 종료 후 다시 실행해 주세요."
+# 4) 포트 8080 / 5173 점유 확인 (기존 node 서버 재시작 시 깔끔히 교체)
+foreach ($checkPort in @(8080, 5173)) {
+    $conn = Get-NetTCPConnection -LocalPort $checkPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($conn) {
+        $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -eq 'node') {
+            Write-Host "  -> 기존 node 프로세스(포트 $checkPort, PID $($proc.Id)) 종료 후 재시작..." -ForegroundColor Yellow
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 600
+        } elseif ($checkPort -eq 8080) {
+            $pname = if ($proc) { "$($proc.ProcessName) (PID $($proc.Id))" } else { "PID $($conn.OwningProcess)" }
+            throw "포트 8080이 다른 프로세스($pname)에 의해 점유되어 있습니다. 종료 후 다시 실행해 주세요."
+        }
     }
 }
 
@@ -163,20 +249,59 @@ $dashDir = Join-Path $Root "admin-dashboard"
 $adbEnv = if ($tools.adb) { "`$env:ADB_PATH='$($tools.adb)'; " } else { "" }
 $scrcpyEnv = if ($tools.scrcpy) { "`$env:SCRCPY_PATH='$($tools.scrcpy)'; " } else { "" }
 
-if ($Background) {
-    New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
-    $serverOut = Join-Path $LogsDir "control-server.log"
-    $serverErr = Join-Path $LogsDir "control-server.err.log"
-    $dashOut = Join-Path $LogsDir "admin-dashboard.log"
-    $dashErr = Join-Path $LogsDir "admin-dashboard.err.log"
-    Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; npm run dev"
-    Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $dashOut -RedirectStandardError $dashErr -ArgumentList "-NoProfile", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
-    Write-Host "[5/5] 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
-} else {
-    Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; npm run dev"
-    Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
+function Test-NeedBuild($srcDir, $distFile) {
+    if (-not (Test-Path $distFile)) { return $true }
+    $distTime = (Get-Item $distFile).LastWriteTimeUtc
+    $newer = Get-ChildItem -Path $srcDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -gt $distTime } |
+        Select-Object -First 1
+    return [bool]$newer
+}
 
-    Start-Sleep -Seconds 3
-    Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
-    Start-Process "http://localhost:5173/"
+if (-not $Dev) {
+    if (Test-NeedBuild (Join-Path $serverDir "src") (Join-Path $serverDir "dist\index.js")) {
+        Write-Host "  -> control-server 최신 프로덕션 빌드 생성 중..." -ForegroundColor Yellow
+        Push-Location $serverDir
+        npm run build
+        Pop-Location
+    }
+    if (Test-NeedBuild (Join-Path $dashDir "src") (Join-Path $dashDir "dist\index.html")) {
+        Write-Host "  -> admin-dashboard 최신 프로덕션 빌드 생성 중..." -ForegroundColor Yellow
+        Push-Location $dashDir
+        npm run build
+        Pop-Location
+    }
+}
+
+if ($Dev) {
+    if ($Background) {
+        New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+        $serverOut = Join-Path $LogsDir "control-server.log"
+        $serverErr = Join-Path $LogsDir "control-server.err.log"
+        $dashOut = Join-Path $LogsDir "admin-dashboard.log"
+        $dashErr = Join-Path $LogsDir "admin-dashboard.err.log"
+        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='0'; npm run dev"
+        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $dashOut -RedirectStandardError $dashErr -ArgumentList "-NoProfile", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
+        Write-Host "[5/5] 개발 모드 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
+    } else {
+        Start-Process powershell -ArgumentList "-NoProfile", "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='0'; npm run dev"
+        Start-Process powershell -ArgumentList "-NoProfile", "-NoExit", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
+        $null = Wait-DashboardReady 30
+        Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
+        Start-Process "http://localhost:5173/"
+    }
+} else {
+    # 프로덕션 모드: control-server 단일 프로세스가 API(:3000) + WS(:8080) + 대시보드(:5173)를 통합 서빙
+    if ($Background) {
+        New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+        $serverOut = Join-Path $LogsDir "control-server.log"
+        $serverErr = Join-Path $LogsDir "control-server.err.log"
+        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; node dist/index.js"
+        Write-Host "[5/5] 통합 서버 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
+    } else {
+        Start-Process powershell -ArgumentList "-NoProfile", "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; node dist/index.js"
+        $null = Wait-DashboardReady 30
+        Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
+        Start-Process "http://localhost:5173/"
+    }
 }

@@ -26,12 +26,29 @@ export interface InstalledApp {
   label: string;
 }
 
+export interface WifiProvisionInput {
+  ssid: string;
+  password?: string;
+  security?: 'open' | 'wpa2' | 'wpa3';
+}
+
+export interface HostWifiInfo {
+  ok: boolean;
+  source: 'hotspot' | 'wifi' | 'none';
+  ssid: string;
+  password: string;
+  security: 'open' | 'wpa2' | 'wpa3';
+  enterprise?: boolean;
+  message: string;
+}
+
 export interface ProvisionResult {
   ok: boolean;
   serial?: string;
   alias?: string;
   serverUrl?: string;
   deviceWifiIp?: string;
+  wifiSynced?: boolean;
   message: string;
 }
 
@@ -50,7 +67,9 @@ export interface QuestSocket {
   error: string | null;
   sendCommand: (req: CommandRequest) => Promise<void>;
   fetchInstalledApps: (serial: string) => Promise<InstalledApp[]>;
-  provisionUsb: (alias?: string, serial?: string) => Promise<ProvisionResult>;
+  provisionUsb: (alias?: string, serial?: string, wifi?: WifiProvisionInput) => Promise<ProvisionResult>;
+  syncUsbWifi: (wifi: WifiProvisionInput, serial?: string) => Promise<ProvisionResult>;
+  fetchHostWifi: () => Promise<HostWifiInfo | null>;
   removeDevice: (serial: string) => Promise<void>;
   clearFrames: (serial?: string) => void;
   dismissResult: () => void;
@@ -93,7 +112,9 @@ export function useQuestSocket(): QuestSocket {
           if (buf.byteLength <= BINARY_HEADER_FIXED_BYTES) return;
           const view = new DataView(buf);
           if (view.getUint8(0) !== BINARY_FRAME_MAGIC) return;
-          const mimeType = view.getUint8(1) === 1 ? 'image/png' : 'image/jpeg';
+          const flags = view.getUint8(1);
+          const mimeType = (flags & 0x01) === 1 ? 'image/png' : 'image/jpeg';
+          const singleEye = (flags & 0x02) !== 0;
           const serialLen = view.getUint8(2);
           if (serialLen === 0 || buf.byteLength <= BINARY_HEADER_FIXED_BYTES + serialLen) return;
           const width = view.getUint16(3, false);
@@ -101,7 +122,7 @@ export function useQuestSocket(): QuestSocket {
           const timestamp = view.getFloat64(7, false);
           const serial = textDecoder.decode(new Uint8Array(buf, BINARY_HEADER_FIXED_BYTES, serialLen));
           const payload = new Uint8Array(buf, BINARY_HEADER_FIXED_BYTES + serialLen);
-          frameStore.setBinary(serial, payload, mimeType, width, height, timestamp);
+          frameStore.setBinary(serial, payload, mimeType, width, height, timestamp, singleEye);
           return;
         }
         let msg: DashboardMessage;
@@ -181,16 +202,42 @@ export function useQuestSocket(): QuestSocket {
     }
   }, []);
 
-  const provisionUsb = useCallback(async (alias?: string, serial?: string): Promise<ProvisionResult> => {
+  const provisionUsb = useCallback(
+    async (alias?: string, serial?: string, wifi?: WifiProvisionInput): Promise<ProvisionResult> => {
+      try {
+        const res = await fetch(`${API_URL}/api/provision`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ alias, serial, ...(wifi?.ssid?.trim() ? { wifi } : {}) }),
+        });
+        return (await res.json()) as ProvisionResult;
+      } catch (e) {
+        return { ok: false, message: e instanceof Error ? e.message : String(e) };
+      }
+    },
+    [],
+  );
+
+  const syncUsbWifi = useCallback(async (wifi: WifiProvisionInput, serial?: string): Promise<ProvisionResult> => {
     try {
-      const res = await fetch(`${API_URL}/api/provision`, {
+      const res = await fetch(`${API_URL}/api/wifi/sync`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ alias, serial }),
+        body: JSON.stringify({ serial, wifi }),
       });
       return (await res.json()) as ProvisionResult;
     } catch (e) {
       return { ok: false, message: e instanceof Error ? e.message : String(e) };
+    }
+  }, []);
+
+  const fetchHostWifi = useCallback(async (): Promise<HostWifiInfo | null> => {
+    try {
+      const res = await fetch(`${API_URL}/api/wifi/host`);
+      if (!res.ok) return null;
+      return (await res.json()) as HostWifiInfo;
+    } catch {
+      return null;
     }
   }, []);
 
@@ -229,6 +276,8 @@ export function useQuestSocket(): QuestSocket {
     sendCommand,
     fetchInstalledApps,
     provisionUsb,
+    syncUsbWifi,
+    fetchHostWifi,
     removeDevice,
     clearFrames,
     dismissResult,

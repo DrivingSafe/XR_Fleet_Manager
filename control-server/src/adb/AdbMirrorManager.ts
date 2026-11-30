@@ -11,6 +11,7 @@ export interface AdbFramePayload {
   width: number;
   height: number;
   mimeType: 'image/jpeg' | 'image/png';
+  singleEye?: boolean;
 }
 
 export interface AdbMirrorOptions {
@@ -18,10 +19,60 @@ export interface AdbMirrorOptions {
   width?: number;
   height?: number;
   quality?: number;
+  stereo?: boolean;
 }
 
 const JPEG_SOI = Buffer.from([0xff, 0xd8]);
 const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+const SCREENCAP_FALLBACK_INTERVAL_MS = 1_500;
+
+function transcodePngToJpeg(
+  png: Buffer,
+  ffmpegBin: string,
+  width: number,
+  qscale: number,
+  cropLeftEye: boolean,
+): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    const vf = cropLeftEye ? `crop=iw/2:ih:0:0,scale=${width}:-2` : `scale=${width}:-2`;
+    const ff = spawn(
+      ffmpegBin,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'png',
+        '-i',
+        'pipe:0',
+        '-frames:v',
+        '1',
+        '-vf',
+        vf,
+        '-vcodec',
+        'mjpeg',
+        '-q:v',
+        String(qscale),
+        '-f',
+        'image2pipe',
+        'pipe:1',
+      ],
+      { stdio: ['pipe', 'pipe', 'ignore'] },
+    );
+    ff.stdout.on('data', (c: Buffer) => chunks.push(c));
+    ff.stdout.on('error', () => {});
+    ff.stdin.on('error', () => {});
+    ff.on('error', () => resolve(null));
+    ff.on('close', (code) => {
+      if (code === 0 && chunks.length > 0) resolve(Buffer.concat(chunks));
+      else resolve(null);
+    });
+    ff.stdin.end(png);
+  });
+}
 
 let cachedFfmpegBin: string | null | undefined;
 
@@ -74,20 +125,22 @@ interface MirrorProfile {
   height: number;
   bitRate: number;
   qscale: number;
+  singleEye: boolean;
 }
 
-function resolveMirrorProfile(opts?: AdbMirrorOptions): MirrorProfile {
+function resolveMirrorProfile(opts?: AdbMirrorOptions, deviceType = 'QUEST'): MirrorProfile {
   const fps = Math.max(1, Math.min(30, Math.round(opts?.fps ?? 8)));
   const rawW = Math.max(160, Math.min(1280, Math.round(opts?.width ?? 480)));
   const rawH = Math.max(90, Math.min(720, Math.round(opts?.height ?? 270)));
   // H.264 인코더는 16의 배수 해상도에서 가장 안정적
   const width = Math.max(160, Math.round(rawW / 16) * 16);
   const height = Math.max(96, Math.round(rawH / 16) * 16);
-  const bitRate = width >= 960 ? 2_000_000 : fps <= 6 ? 700_000 : 1_200_000;
+  const singleEye = deviceType === 'QUEST' && opts?.stereo !== true;
+  const bitRate = width >= 960 ? 1_800_000 : fps <= 6 ? 600_000 : 1_000_000;
   const quality = opts?.quality ?? 45;
   // ffmpeg mjpeg -q:v: 2(최고) ~ 31(최저). quality 35→10, 45→8, 55→6
   const qscale = Math.max(3, Math.min(14, Math.round(16 - quality * 0.18)));
-  return { fps, width, height, bitRate, qscale };
+  return { fps, width, height, bitRate, qscale, singleEye };
 }
 
 interface MirrorSession {
@@ -105,6 +158,7 @@ interface MirrorSession {
  */
 export class AdbMirrorManager {
   private readonly sessions = new Map<string, MirrorSession>();
+  private readonly wanted = new Map<string, AdbMirrorOptions | undefined>();
   private readonly ffmpegBin = resolveFfmpegBin();
 
   constructor(
@@ -114,28 +168,42 @@ export class AdbMirrorManager {
   ) {}
 
   syncDevices(devices: DeviceSnapshot[], enabled: boolean, opts?: AdbMirrorOptions): void {
+    let idx = 0;
     for (const d of devices) {
-      if (!enabled || d.sdkConnected || d.status !== 'ONLINE' || d.ip === '0.0.0.0') {
+      if (!enabled) {
+        this.wanted.delete(d.serial);
         this.stop(d.serial);
+        continue;
+      }
+      this.wanted.set(d.serial, opts);
+      // 슬립/미착용(screenOn === false) 상태에서는 무선 채널 보호를 위해 깨어날 때까지 대기
+      if (d.sdkConnected || d.status !== 'ONLINE' || d.ip === '0.0.0.0' || d.screenOn === false) {
+        this.stopSessionOnly(d.serial);
       } else {
-        this.start(d.serial, d.ip, opts);
+        this.start(d.serial, d.ip, opts, idx * 120, d.deviceType);
+        idx++;
       }
     }
   }
 
   onDeviceUpdate(d: DeviceSnapshot): void {
+    const isWanted = this.wanted.has(d.serial);
+    const opts = this.wanted.get(d.serial);
     const s = this.sessions.get(d.serial);
-    if (!s) return;
-    if (d.sdkConnected || d.status !== 'ONLINE' || d.ip === '0.0.0.0') {
-      this.stop(d.serial);
-    } else {
+    if (d.sdkConnected || d.status !== 'ONLINE' || d.ip === '0.0.0.0' || d.screenOn === false) {
+      if (s) this.stopSessionOnly(d.serial);
+      return;
+    }
+    if (s) {
       s.ip = d.ip;
+    } else if (isWanted) {
+      this.start(d.serial, d.ip, opts, 0, d.deviceType);
     }
   }
 
-  start(serial: string, ip: string, opts?: AdbMirrorOptions): void {
+  start(serial: string, ip: string, opts?: AdbMirrorOptions, initialDelayMs = 0, deviceType = 'QUEST'): void {
     if ((!this.adb.captureScreen && !this.ffmpegBin) || ip === '0.0.0.0') return;
-    const profile = resolveMirrorProfile(opts);
+    const profile = resolveMirrorProfile(opts, deviceType);
     const existing = this.sessions.get(serial);
     if (existing?.active) {
       existing.ip = ip;
@@ -143,9 +211,10 @@ export class AdbMirrorManager {
         existing.profile.fps !== profile.fps ||
         existing.profile.width !== profile.width ||
         existing.profile.height !== profile.height ||
-        existing.profile.bitRate !== profile.bitRate;
+        existing.profile.bitRate !== profile.bitRate ||
+        existing.profile.singleEye !== profile.singleEye;
       if (!changed) return;
-      this.stop(serial);
+      this.stopSessionOnly(serial);
     }
     const state: MirrorSession = { active: true, ip, profile, procs: [] };
     this.sessions.set(serial, state);
@@ -154,10 +223,21 @@ export class AdbMirrorManager {
         this.ffmpegBin ? `h264-${profile.width}x${profile.height}@${profile.fps}fps` : 'screencap'
       })`,
     );
-    void this.loop(serial, state);
+    if (initialDelayMs > 0) {
+      state.timer = setTimeout(() => {
+        if (state.active) void this.loop(serial, state);
+      }, initialDelayMs);
+    } else {
+      void this.loop(serial, state);
+    }
   }
 
   stop(serial: string): void {
+    this.wanted.delete(serial);
+    this.stopSessionOnly(serial);
+  }
+
+  private stopSessionOnly(serial: string): void {
     const s = this.sessions.get(serial);
     if (!s) return;
     s.active = false;
@@ -175,7 +255,8 @@ export class AdbMirrorManager {
   }
 
   stopAll(): void {
-    for (const serial of [...this.sessions.keys()]) this.stop(serial);
+    this.wanted.clear();
+    for (const serial of [...this.sessions.keys()]) this.stopSessionOnly(serial);
   }
 
   private async loop(serial: string, state: MirrorSession): Promise<void> {
@@ -210,13 +291,20 @@ export class AdbMirrorManager {
           if (!state.active) return;
           consecutiveFailures = 0;
           if (png.length > 0) {
+            // 무압축 원본 PNG(수 MB) 폭주 방지: ffmpeg 가 있으면 저용량 JPEG 로 축소 변환
+            const outW = state.profile.singleEye ? Math.round(state.profile.width / 2) : state.profile.width;
+            const jpeg = this.ffmpegBin
+              ? await transcodePngToJpeg(png, this.ffmpegBin, outW, state.profile.qscale, state.profile.singleEye)
+              : null;
+            if (!state.active) return;
             this.onFrame({
               serial,
               timestamp: Date.now(),
-              width: 0,
+              width: jpeg ? outW : 0,
               height: 0,
-              data: png,
-              mimeType: 'image/png',
+              data: jpeg ?? png,
+              mimeType: jpeg ? 'image/jpeg' : 'image/png',
+              singleEye: Boolean(jpeg && state.profile.singleEye),
             });
           }
         } catch (e) {
@@ -224,7 +312,7 @@ export class AdbMirrorManager {
           const msg = e instanceof Error ? e.message : String(e);
           if (consecutiveFailures >= 5) {
             this.log(`[adb-mirror] stopped for ${serial} after 5 failures: ${msg}`);
-            this.stop(serial);
+            this.stopSessionOnly(serial);
             return;
           }
           await new Promise<void>((resolve) => {
@@ -234,7 +322,7 @@ export class AdbMirrorManager {
         }
         if (!state.active) return;
         await new Promise<void>((resolve) => {
-          state.timer = setTimeout(resolve, 50);
+          state.timer = setTimeout(resolve, SCREENCAP_FALLBACK_INTERVAL_MS);
         });
       }
     }
@@ -247,7 +335,9 @@ export class AdbMirrorManager {
     const startPipeline = (resolve: (n: number) => void) => {
       if (!state.active) return resolve(0);
       let framesSent = 0;
-      const { fps, width, height, bitRate, qscale } = state.profile;
+      const { fps, width, height, bitRate, qscale, singleEye } = state.profile;
+      const outWidth = singleEye ? Math.round(width / 2) : width;
+      const vfFilter = singleEye ? `crop=iw/2:ih:0:0,fps=${fps}` : `fps=${fps}`;
       const adbProc = spawn(
         adbBin,
         [
@@ -285,7 +375,7 @@ export class AdbMirrorManager {
           'pipe:0',
           '-an',
           '-vf',
-          `fps=${fps}`,
+          vfFilter,
           '-f',
           'image2pipe',
           '-vcodec',
@@ -325,10 +415,11 @@ export class AdbMirrorManager {
           this.onFrame({
             serial,
             timestamp: Date.now(),
-            width,
+            width: outWidth,
             height,
             data: jpeg,
             mimeType: 'image/jpeg',
+            singleEye,
           });
         }
       });

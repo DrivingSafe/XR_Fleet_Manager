@@ -96,6 +96,7 @@ export class AdbBackupExecutor implements AdbExecutor {
   private readonly waiters: Array<() => void> = [];
   private readonly perDeviceTail = new Map<string, Promise<unknown>>();
   private readonly mirrorConnected = new Set<string>();
+  private readonly connectedIps = new Set<string>();
 
   constructor(opts: AdbBackupOptions = {}) {
     const bin = resolveAdbBin();
@@ -123,7 +124,6 @@ export class AdbBackupExecutor implements AdbExecutor {
 
   disconnectMirror(ip: string): void {
     this.mirrorConnected.delete(ip);
-    Promise.resolve(this.client.disconnect(ip, this.devicePort)).catch(() => undefined);
   }
 
   private enqueue<T>(ip: string, fn: () => Promise<T>): Promise<T> {
@@ -163,9 +163,22 @@ export class AdbBackupExecutor implements AdbExecutor {
       );
     });
 
+    let failed = false;
     const work = (async () => {
-      await this.client.connect(ip, this.devicePort);
-      const stream = await this.client.getDevice(deviceId).shell(shellCommand);
+      if (!this.connectedIps.has(ip)) {
+        await this.client.connect(ip, this.devicePort);
+        this.connectedIps.add(ip);
+      }
+      let stream: Awaited<ReturnType<ReturnType<typeof this.client.getDevice>['shell']>>;
+      try {
+        stream = await this.client.getDevice(deviceId).shell(shellCommand);
+      } catch {
+        // 기기 재연결 등으로 기존 ADB 세션이 끊긴 경우 1회 재연결 시도
+        this.connectedIps.delete(ip);
+        await this.client.connect(ip, this.devicePort);
+        this.connectedIps.add(ip);
+        stream = await this.client.getDevice(deviceId).shell(shellCommand);
+      }
       commandSent = true;
       if (expectDisconnect) {
         // reboot 등: 응답이 오거나, 끊기거나, 잠시 후 무응답이면 명령은 전달된 것으로 본다
@@ -183,13 +196,16 @@ export class AdbBackupExecutor implements AdbExecutor {
       return await Promise.race([work, timeout]);
     } catch (e) {
       if (expectDisconnect && commandSent) return '(device disconnected after command)';
+      failed = true;
       throw e;
     } finally {
       clearTimeout(settleTimer);
       clearTimeout(timer);
-      // 성공/실패/타임아웃 어느 경우든 세션 정리 (미러링 중인 기기는 세션 유지)
+      // 무선 ADB 세션을 매번 끊으면 재연결 폭풍 및 scrcpy 강제 종료가 발생하므로,
+      // 재부팅/전원종료 또는 오류 발생 시에만 세션을 정리한다.
       work.catch(() => undefined);
-      if (!this.mirrorConnected.has(ip)) {
+      if ((expectDisconnect || failed) && !this.mirrorConnected.has(ip)) {
+        this.connectedIps.delete(ip);
         Promise.resolve(this.client.disconnect(ip, this.devicePort)).catch(() => undefined);
       }
     }

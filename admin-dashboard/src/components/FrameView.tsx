@@ -23,7 +23,7 @@ export default function FrameView({ frame, alt, mode = 'crop', blendShiftPct = 4
   const src = frame.src;
 
   useEffect(() => {
-    if (mode !== 'blend') return;
+    if (mode !== 'blend' || frame.singleEye) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     let cancelled = false;
@@ -68,10 +68,33 @@ export default function FrameView({ frame, alt, mode = 'crop', blendShiftPct = 4
     };
   }, [src, mode, blendShiftPct]);
 
+  // 전송 단계에서 이미 단안(좌안)으로 크롭된 프레임인 경우
+  if (frame.singleEye) {
+    if (mode === 'crop') {
+      return (
+        <div className={`relative h-full w-full overflow-hidden bg-black ${className}`}>
+          <img
+            src={src}
+            alt={alt}
+            decoding="async"
+            draggable={false}
+            className="absolute inset-0 h-full w-full object-cover"
+            style={{ transform: 'scale(1.32)', transformOrigin: '50% 50%' }}
+          />
+        </div>
+      );
+    }
+    return (
+      <div className={`relative h-full w-full overflow-hidden bg-black ${className}`}>
+        <img src={src} alt={alt} decoding="async" draggable={false} className="absolute inset-0 h-full w-full object-cover" />
+      </div>
+    );
+  }
+
   if (mode === 'sbs') {
     return (
       <div className={`relative h-full w-full overflow-hidden bg-black ${className}`}>
-        <img src={src} alt={alt} className="absolute inset-0 h-full w-full object-contain" />
+        <img src={src} alt={alt} decoding="async" draggable={false} className="absolute inset-0 h-full w-full object-contain" />
       </div>
     );
   }
@@ -90,6 +113,8 @@ export default function FrameView({ frame, alt, mode = 'crop', blendShiftPct = 4
         <img
           src={src}
           alt={alt}
+          decoding="async"
+          draggable={false}
           className="absolute inset-y-0 left-0 h-full w-[200%] max-w-none object-cover object-left"
           style={{ transform: 'scale(1.32)', transformOrigin: '25% 50%' }}
         />
@@ -103,6 +128,8 @@ export default function FrameView({ frame, alt, mode = 'crop', blendShiftPct = 4
       <img
         src={src}
         alt={alt}
+        decoding="async"
+        draggable={false}
         className="absolute inset-y-0 left-0 h-full w-[200%] max-w-none object-cover object-left"
       />
     </div>

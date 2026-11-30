@@ -2,6 +2,8 @@ export interface DeviceFrame {
   /** 렌더링 가능한 이미지 URL (blob: 또는 data: URL) */
   src: string;
   isObjectUrl?: boolean;
+  /** 전송 전에 이미 좌안 단안으로 크롭된 프레임인지 여부 */
+  singleEye?: boolean;
   mimeType?: 'image/jpeg' | 'image/png';
   width: number;
   height: number;
@@ -54,12 +56,14 @@ export class FrameStore {
     width: number,
     height: number,
     timestamp: number,
+    singleEye = false,
   ): void {
     if (typeof document !== 'undefined' && document.hidden) return;
     const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeType }));
     this.enqueue(serial, {
       src: url,
       isObjectUrl: true,
+      singleEye,
       mimeType,
       width,
       height,

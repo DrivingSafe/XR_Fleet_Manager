@@ -42,14 +42,7 @@ if (-not $apk) {
     throw "Agent APK 를 찾을 수 없습니다 (quest-agent 빌드 또는 prebuilt\quest-agent-debug.apk 필요)."
 }
 
-$pcIp = (Get-NetIPAddress -AddressFamily IPv4 |
-    Where-Object { $_.IPAddress -notmatch '^127\.|^169\.254\.' -and $_.InterfaceAlias -notmatch 'vEthernet|WSL|Loopback' } |
-    Select-Object -First 1 -ExpandProperty IPAddress)
-if (-not $pcIp) {
-    $pcIp = Read-Host "PC 의 Wi-Fi IP 주소를 입력해 주세요 (예: 192.168.0.10)"
-}
 $wsPort = Detect-WsPort
-$serverUrl = "ws://${pcIp}:${wsPort}"
 
 Write-Host "[1/4] 연결된 Quest 기기 확인 중..." -ForegroundColor Yellow
 Write-Host "  - Quest 화면이 켜진 상태에서 USB 케이블을 꽂아 주세요."
@@ -58,7 +51,7 @@ Write-Host ""
 
 $serial = $null
 for ($i = 0; $i -lt 30; $i++) {
-    $lines = & $adb devices | Select-String "^\S+\s+device$"
+    $lines = & $adb devices | Select-String "^\S+\s+device$" | Where-Object { $_.Line -notmatch ':' }
     if ($lines) {
         $serial = ($lines[0].Line -split "\s+")[0].Trim()
         break
@@ -68,6 +61,31 @@ for ($i = 0; $i -lt 30; $i++) {
 if (-not $serial) {
     throw "USB로 연결된 Quest 기기를 찾지 못했습니다. 케이블과 헤드셋 내 'USB 디버깅 허용' 여부를 확인 후 다시 실행해 주세요."
 }
+
+# 기기 wlan0 대역과 일치하는 PC IP 최우선 → 모바일 핫스팟(192.168.137.x) 우선 → 일반 사설 IP 순 선택
+$questWifiOut = (& $adb -s $serial shell ip -4 addr show wlan0 2>$null) -join "`n"
+$questIp = if ($questWifiOut -match 'inet\s+(\d+\.\d+\.\d+\.\d+)') { $Matches[1] } else { $null }
+$questPrefix = if ($questIp) { ($questIp -split '\.')[0..2] -join '.' } else { $null }
+
+$netAddrs = Get-NetIPAddress -AddressFamily IPv4 |
+    Where-Object { $_.IPAddress -notmatch '^127\.|^169\.254\.' -and $_.InterfaceAlias -notmatch 'vEthernet|WSL|Loopback|VMware|VirtualBox' }
+
+$pcIp = $null
+if ($questPrefix) {
+    $pcIp = $netAddrs | Where-Object { $_.IPAddress.StartsWith("$questPrefix.") } | Select-Object -First 1 -ExpandProperty IPAddress
+}
+if (-not $pcIp) {
+    $pcIp = $netAddrs |
+        Where-Object { $_.IPAddress -like '192.168.137.*' -or $_.InterfaceAlias -match '로컬 영역 연결\*|Local Area Connection\*|Wi-Fi Direct|Mobile Hotspot' } |
+        Select-Object -First 1 -ExpandProperty IPAddress
+}
+if (-not $pcIp) {
+    $pcIp = $netAddrs | Select-Object -First 1 -ExpandProperty IPAddress
+}
+if (-not $pcIp) {
+    $pcIp = Read-Host "PC 의 Wi-Fi/핫스팟 IP 주소를 입력해 주세요 (예: 192.168.137.1)"
+}
+$serverUrl = "ws://${pcIp}:${wsPort}"
 
 Write-Host "  -> 기기 인식 완료! 시리얼: $serial" -ForegroundColor Green
 Write-Host ""
@@ -88,6 +106,7 @@ $pkg = "com.questmdm.agent"
 & $adb -s $serial shell appops set $pkg PROJECT_MEDIA allow
 & $adb -s $serial shell appops set $pkg WRITE_SETTINGS allow
 & $adb -s $serial shell dumpsys deviceidle whitelist +$pkg | Out-Null
+& $adb -s $serial shell setprop debug.oculus.guardian_pause 1 2>$null
 
 Write-Host "[4/4] 관제 서버 주소($serverUrl) 등록 및 무선 ADB 활성화 중..." -ForegroundColor Yellow
 $escUrl = [Security.SecurityElement]::Escape($serverUrl)

@@ -1,3 +1,4 @@
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -6,7 +7,8 @@ import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AdbBackupExecutor } from './adb/AdbBackupExecutor';
 import { AdbMirrorManager } from './adb/AdbMirrorManager';
-import { provisionUsbQuest } from './adb/UsbProvisioner';
+import { detectHostWifi, type WifiSecurity } from './adb/HostWifi';
+import { connectUsbDeviceWifi, pickMatchingLanIp, provisionUsbQuest, type WifiSyncOptions } from './adb/UsbProvisioner';
 import { WirelessAdbManager } from './adb/WirelessAdbManager';
 import { CommandRouter } from './core/CommandRouter';
 import { DeviceRegistry } from './core/DeviceRegistry';
@@ -15,6 +17,8 @@ import { isCommandRequest, parseAgentMessage, type DashboardMessage } from './ty
 
 const WS_PORT = Number(process.env.WS_PORT ?? 8080);
 const HTTP_PORT = Number(process.env.HTTP_PORT ?? 3000);
+const WEB_PORT = Number(process.env.WEB_PORT ?? 5173);
+const DISCOVERY_PORT = Number(process.env.DISCOVERY_PORT ?? 29001);
 const ADB_DEVICE_PORT = Number(process.env.ADB_DEVICE_PORT ?? 5555);
 const ADB_SERVER_HOST = process.env.ADB_SERVER_HOST ?? '127.0.0.1';
 const ADB_SERVER_PORT = Number(process.env.ADB_SERVER_PORT ?? 5037);
@@ -32,7 +36,8 @@ const router = new CommandRouter(registry, adb, { log }, profiles);
 const wirelessAdb = new WirelessAdbManager(log);
 wirelessAdb.startAutoWireless();
 const BINARY_FRAME_MAGIC = 0x01;
-const BINARY_HEADER_FIXED_BYTES = 15; // magic(1) + mime(1) + serialLen(1) + width(2) + height(2) + timestamp(8)
+const BINARY_FLAG_SINGLE_EYE = 0x02;
+const BINARY_HEADER_FIXED_BYTES = 15; // magic(1) + flags(1) + serialLen(1) + width(2) + height(2) + timestamp(8)
 
 function encodeBinaryFrame(
   serial: string,
@@ -41,12 +46,13 @@ function encodeBinaryFrame(
   height: number,
   mimeType: 'image/jpeg' | 'image/png',
   payload: Buffer,
+  singleEye = false,
 ): Buffer {
   const serialBuf = Buffer.from(serial, 'utf8');
   const serialLen = Math.min(255, serialBuf.length);
   const out = Buffer.allocUnsafe(BINARY_HEADER_FIXED_BYTES + serialLen + payload.length);
   out[0] = BINARY_FRAME_MAGIC;
-  out[1] = mimeType === 'image/png' ? 1 : 0;
+  out[1] = (mimeType === 'image/png' ? 1 : 0) | (singleEye ? BINARY_FLAG_SINGLE_EYE : 0);
   out[2] = serialLen;
   out.writeUInt16BE(Math.max(0, Math.min(65535, width)), 3);
   out.writeUInt16BE(Math.max(0, Math.min(65535, height)), 5);
@@ -68,7 +74,7 @@ const adbMirror = new AdbMirrorManager(
   (f) => {
     if (dashboards.size === 0) return;
     pushBinaryFrameToDashboards(
-      encodeBinaryFrame(f.serial, f.timestamp, f.width, f.height, f.mimeType, f.data),
+      encodeBinaryFrame(f.serial, f.timestamp, f.width, f.height, f.mimeType, f.data, f.singleEye === true),
     );
   },
   log,
@@ -79,7 +85,7 @@ registry.start();
 //   /dashboard  → 관리자 대시보드 (서버→클라이언트 푸시)
 //   그 외 경로   → Quest Agent
 
-const wss = new WebSocketServer({ port: WS_PORT });
+const wss = new WebSocketServer({ port: WS_PORT, perMessageDeflate: false });
 const dashboards = new Set<WebSocket>();
 const alive = new WeakMap<WebSocket, boolean>();
 
@@ -100,14 +106,36 @@ function pushBinaryFrameToDashboards(packet: Buffer): void {
   }
 }
 
-registry.onUpdate((device) => {
+let autoDisableGuardian = process.env.AUTO_DISABLE_GUARDIAN !== '0';
+const lastOnlineBySerial = new Map<string, boolean>();
+
+registry.onUpdate((device, shouldBroadcast) => {
+  const wasOnline = lastOnlineBySerial.get(device.serial) === true;
+  const isOnline = device.status === 'ONLINE';
+  lastOnlineBySerial.set(device.serial, isOnline);
+
+  // Quest 재부팅 시 debug.oculus.guardian_pause 가 0으로 초기화되므로, 오프라인→온라인 전환 시 자동 재적용
+  if (!wasOnline && isOnline && autoDisableGuardian && device.deviceType === 'QUEST' && device.ip && device.ip !== '0.0.0.0') {
+    const target = { serial: device.serial, ip: device.ip };
+    setTimeout(() => {
+      void adb
+        .run(target, 'setprop debug.oculus.guardian_pause 1')
+        .then(() => log(`[guardian] auto-disabled on ${device.alias} (${device.ip})`))
+        .catch(() => {});
+    }, 1_500).unref();
+  }
+
   adbMirror.onDeviceUpdate(device);
-  pushToDashboards({ type: 'DEVICE_UPDATE', device });
+  if (shouldBroadcast) {
+    pushToDashboards({ type: 'DEVICE_UPDATE', device });
+  }
 });
 
 let dashboardStopTimer: NodeJS.Timeout | null = null;
 
 wss.on('connection', (ws, req) => {
+  req.socket.setNoDelay(true);
+  req.socket.setKeepAlive(true, 15_000);
   const isDashboard = (req.url ?? '').startsWith('/dashboard');
   alive.set(ws, true);
   ws.on('pong', () => alive.set(ws, true));
@@ -240,26 +268,57 @@ app.delete('/api/devices/:serial', (req, res) => {
   res.json({ ok: true });
 });
 
+function parseWifiOptions(raw: unknown): WifiSyncOptions | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const ssid = typeof obj.ssid === 'string' ? obj.ssid.trim() : '';
+  if (!ssid) return undefined;
+  const password = typeof obj.password === 'string' ? obj.password : '';
+  const sec = obj.security;
+  const security: WifiSecurity = sec === 'open' || sec === 'wpa3' ? sec : 'wpa2';
+  return { ssid, password, security };
+}
+
+app.get('/api/wifi/host', async (_req, res) => {
+  res.json(await detectHostWifi());
+});
+
+app.post('/api/wifi/sync', async (req, res) => {
+  const wifi = parseWifiOptions(req.body?.wifi ?? req.body);
+  if (!wifi) {
+    res.status(400).json({ ok: false, message: 'Wi-Fi 이름(SSID)이 필요합니다.' });
+    return;
+  }
+  const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
+  log(`[api] sync USB Quest Wi-Fi → '${wifi.ssid}' (serial=${serial ?? 'auto'})`);
+  const result = await connectUsbDeviceWifi(wifi, serial);
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
 /**
- * POST /api/provision  { alias?: string }
- * USB로 연결된 Quest 1대에 Agent 설치 · 권한 부여 · 서버 주소/별칭 등록을 수행한다.
+ * POST /api/provision  { alias?: string, serial?: string, wifi?: { ssid, password?, security? } }
+ * USB로 연결된 Quest 1대에 (선택) Wi-Fi 동기화 · Agent 설치 · 권한 부여 · 서버 주소/별칭 등록을 수행한다.
  */
 app.post('/api/provision', async (req, res) => {
   const alias = typeof req.body?.alias === 'string' ? req.body.alias : undefined;
   const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
-  log(`[api] provision USB Quest (serial=${serial ?? 'auto'}, alias=${alias ?? 'auto'})`);
+  const wifi = parseWifiOptions(req.body?.wifi);
+  log(
+    `[api] provision USB Quest (serial=${serial ?? 'auto'}, alias=${alias ?? 'auto'}, wifi=${wifi?.ssid ?? 'keep'})`,
+  );
   const result = await provisionUsbQuest(
     WS_PORT,
     alias,
     (s) => registry.get(s)?.agentConnected === true,
     profiles,
     serial,
+    wifi,
   );
   res.status(result.ok ? 200 : 400).json(result);
 });
 
-app.get('/api/adb/status', async (_req, res) => {
-  res.json(await wirelessAdb.getStatus());
+app.get('/api/adb/status', async (req, res) => {
+  res.json(await wirelessAdb.getStatus(req.query.force === '1'));
 });
 
 app.post('/api/adb/connect', async (req, res) => {
@@ -316,6 +375,9 @@ app.post('/api/commands', async (req, res) => {
   if (body.action === 'SET_MIRROR' && body.params?.enabled === false) {
     adbMirror.syncDevices(targets, false);
   }
+  if (body.action === 'SET_GUARDIAN' && body.target === 'ALL') {
+    autoDisableGuardian = body.params?.enabled === false;
+  }
   const results = await router.dispatch(body);
   // Quest 3 의 하드웨어 근접 센서도 무선 ADB 가 열려 있을 때 보조로 동기화 (실패해도 명령 결과에는 영향 없음)
   if (body.action === 'WAKE_UP' || body.action === 'SET_KEEP_AWAKE') {
@@ -341,6 +403,7 @@ app.post('/api/commands', async (req, res) => {
         width: body.params?.width,
         height: body.params?.height,
         quality: body.params?.quality,
+        stereo: body.params?.stereo,
       });
     }
   }
@@ -350,9 +413,62 @@ app.post('/api/commands', async (req, res) => {
   res.json({ results });
 });
 
+// 프로덕션 대시보드 정적 번들 통합 서빙 (별도 vite 프로세스 없이 단일 서버로 구동 가능)
+const dashboardDist = path.resolve(__dirname, '../../admin-dashboard/dist');
+const hasDashboardDist = fs.existsSync(path.join(dashboardDist, 'index.html'));
+if (hasDashboardDist) {
+  app.use(express.static(dashboardDist));
+}
+
 const server = http.createServer(app);
-server.listen(HTTP_PORT, () => log(`HTTP API  :${HTTP_PORT}`));
+server.listen(HTTP_PORT, () => log(`HTTP API  :${HTTP_PORT}${hasDashboardDist ? ' (+ static dashboard)' : ''}`));
+
+let webServer: http.Server | null = null;
+if (hasDashboardDist && WEB_PORT > 0 && WEB_PORT !== HTTP_PORT) {
+  webServer = http.createServer(app);
+  webServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      log(`Web UI    :${WEB_PORT} already in use (external dev server active)`);
+    } else {
+      log(`Web UI    :${WEB_PORT} error: ${err.message}`);
+    }
+    webServer = null;
+  });
+  webServer.listen(WEB_PORT, () => log(`Web UI    :${WEB_PORT} (unified static)`));
+}
+
 wss.on('listening', () => log(`WebSocket :${WS_PORT} (agents) / :${WS_PORT}/dashboard`));
+
+// 로컬 서브넷 UDP 서버 자동 탐색 응답기 (평시 트래픽 0B, 기기 재연결 3회 실패 시에만 1회 응답)
+let discoverySocket: dgram.Socket | null = null;
+if (DISCOVERY_PORT > 0) {
+  try {
+    const udp = dgram.createSocket('udp4');
+    udp.on('error', (err) => {
+      log(`[discovery] UDP :${DISCOVERY_PORT} disabled (${err.message})`);
+      try {
+        udp.close();
+      } catch {
+        /* ignore */
+      }
+      discoverySocket = null;
+    });
+    udp.on('message', (msg, rinfo) => {
+      if (msg.toString('utf8').trim() !== 'QUESTMDM_DISCOVER_V1') return;
+      const serverIp = pickMatchingLanIp(rinfo.address);
+      if (!serverIp) return;
+      const reply = Buffer.from(`QUESTMDM_HERE ws://${serverIp}:${WS_PORT}`, 'utf8');
+      udp.send(reply, rinfo.port, rinfo.address, () => undefined);
+    });
+    udp.bind(DISCOVERY_PORT, () => {
+      log(`Discovery :${DISCOVERY_PORT}/udp`);
+    });
+    udp.unref();
+    discoverySocket = udp;
+  } catch {
+    discoverySocket = null;
+  }
+}
 
 function shutdown(): void {
   log('shutting down');
@@ -360,7 +476,13 @@ function shutdown(): void {
   wirelessAdb.stopAllPreviews();
   adbMirror.stopAll();
   registry.stop();
+  try {
+    discoverySocket?.close();
+  } catch {
+    /* ignore */
+  }
   wss.close();
+  webServer?.close();
   server.close();
   setTimeout(() => process.exit(0), 500).unref();
 }

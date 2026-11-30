@@ -388,6 +388,35 @@ export default function BulkControlBar({
         <span className="hidden h-4 w-px bg-slate-800 sm:block" />
 
         <div className="flex items-center gap-1">
+          <span
+            className="text-[11px] text-slate-400"
+            title="Quest 가디언 바운더리 팝업/경계 제어 (무선 ADB 필요)"
+          >
+            바운더리
+          </span>
+          <button
+            type="button"
+            disabled={off}
+            onClick={() => onSend({ action: 'SET_GUARDIAN', params: { enabled: false } })}
+            title="바운더리 일시 중지 — 교육생 위치 이동/미설정 시에도 경계 설정 팝업 없이 바로 실행됩니다 (재부팅 시 자동 재적용)"
+            className="rounded bg-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+          >
+            끄기
+          </button>
+          <button
+            type="button"
+            disabled={off}
+            onClick={() => onSend({ action: 'SET_GUARDIAN', params: { enabled: true } })}
+            title="바운더리 다시 활성화"
+            className="rounded bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300 ring-1 ring-slate-700 hover:bg-slate-700 disabled:opacity-40"
+          >
+            켜기
+          </button>
+        </div>
+
+        <span className="hidden h-4 w-px bg-slate-800 sm:block" />
+
+        <div className="flex items-center gap-1">
           <button
             type="button"
             disabled={off}

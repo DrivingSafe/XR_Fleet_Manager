@@ -158,6 +158,8 @@ class FakeQuest {
         return ['SUCCESS', p.enabled === false ? 'attention overlay hidden' : 'attention overlay shown'];
       case 'CLOSE_POPUPS':
         return ['SUCCESS', p.goHome ? 'sent HOME' : 'closed popups / BACK'];
+      case 'SET_GUARDIAN':
+        return ['UNSUPPORTED', 'guardian control uses ADB'];
       case 'REBOOT_DEVICE':
         return ['UNSUPPORTED', 'reboot requires system privilege; use ADB fallback'];
       case 'SHUTDOWN_DEVICE':

@@ -14,6 +14,7 @@ const ACTION_LABEL: Record<string, string> = {
   WAKE_UP: '화면 깨우기',
   SLEEP: '화면 재우기',
   SET_KEEP_AWAKE: '슬립 방지 설정',
+  SET_GUARDIAN: '바운더리 설정',
   SET_ATTENTION: '교육생 집중 안내',
   CLOSE_POPUPS: '팝업/메뉴 닫기',
   REBOOT_DEVICE: '재부팅',

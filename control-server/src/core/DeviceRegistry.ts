@@ -14,9 +14,36 @@ import {
 interface Entry {
   snapshot: DeviceSnapshot;
   socket: WebSocket | null;
+  lastBroadcastAt: number;
 }
 
 const WS_OPEN = 1;
+const HEARTBEAT_BROADCAST_MS = 15_000;
+
+function hasMeaningfulChange(a: DeviceSnapshot, b: DeviceSnapshot): boolean {
+  return (
+    a.status !== b.status ||
+    a.agentConnected !== b.agentConnected ||
+    a.ip !== b.ip ||
+    a.alias !== b.alias ||
+    a.battery !== b.battery ||
+    a.isCharging !== b.isCharging ||
+    Math.round(a.temperature * 2) !== Math.round(b.temperature * 2) ||
+    Math.round(a.wifiRssi / 3) !== Math.round(b.wifiRssi / 3) ||
+    a.screenOn !== b.screenOn ||
+    a.ramUsedPct !== b.ramUsedPct ||
+    a.storageFreeGb !== b.storageFreeGb ||
+    a.wifiLinkMbps !== b.wifiLinkMbps ||
+    a.wifiFreqMhz !== b.wifiFreqMhz ||
+    a.volumePct !== b.volumePct ||
+    a.brightnessPct !== b.brightnessPct ||
+    a.deviceType !== b.deviceType ||
+    a.agentVersion !== b.agentVersion ||
+    a.foregroundPackage !== b.foregroundPackage ||
+    a.kioskLocked !== b.kioskLocked ||
+    a.sdkConnected !== b.sdkConnected
+  );
+}
 
 /**
  * 연결된 Quest 기기의 최신 상태와 serial ↔ ip ↔ WebSocket 매핑.
@@ -28,6 +55,7 @@ const WS_OPEN = 1;
 export class DeviceRegistry extends EventEmitter {
   private readonly entries = new Map<string, Entry>();
   private sweeper: NodeJS.Timeout | null = null;
+  private saveTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly offlineMs: number = DEVICE_OFFLINE_TIMEOUT_MS,
@@ -47,9 +75,14 @@ export class DeviceRegistry extends EventEmitter {
   stop(): void {
     if (this.sweeper) clearInterval(this.sweeper);
     this.sweeper = null;
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+      this.flushPersistedSync();
+    }
   }
 
-  onUpdate(listener: (snapshot: DeviceSnapshot) => void): void {
+  onUpdate(listener: (snapshot: DeviceSnapshot, broadcast: boolean) => void): void {
     this.on('update', listener);
   }
 
@@ -57,35 +90,44 @@ export class DeviceRegistry extends EventEmitter {
   upsertTelemetry(msg: TelemetryMessage, socket: WebSocket): DeviceSnapshot {
     const { device: d, appState: a } = msg;
     const prev = this.entries.get(d.serial);
+    const now = Date.now();
+
+    const snapshot: DeviceSnapshot = {
+      serial: d.serial,
+      ip: d.ip,
+      alias: d.alias,
+      battery: d.battery,
+      isCharging: d.isCharging,
+      temperature: d.temperature,
+      wifiRssi: d.wifiRssi,
+      ...(d.screenOn !== undefined ? { screenOn: d.screenOn } : {}),
+      ...(d.ramUsedPct !== undefined ? { ramUsedPct: d.ramUsedPct } : {}),
+      ...(d.storageFreeGb !== undefined ? { storageFreeGb: d.storageFreeGb } : {}),
+      ...(d.wifiLinkMbps !== undefined ? { wifiLinkMbps: d.wifiLinkMbps } : {}),
+      ...(d.wifiFreqMhz !== undefined ? { wifiFreqMhz: d.wifiFreqMhz } : {}),
+      ...(d.volumePct !== undefined ? { volumePct: d.volumePct } : {}),
+      ...(d.brightnessPct !== undefined ? { brightnessPct: d.brightnessPct } : {}),
+      deviceType: this.profiles ? this.profiles.detect(d) : (d.deviceType ?? 'QUEST'),
+      ...(d.agentVersion !== undefined ? { agentVersion: d.agentVersion } : {}),
+      ...(d.manufacturer !== undefined ? { manufacturer: d.manufacturer } : {}),
+      ...(d.model !== undefined ? { model: d.model } : {}),
+      foregroundPackage: a.foregroundPackage,
+      kioskLocked: a.kioskLocked,
+      sdkConnected: a.sdkConnected,
+      status: 'ONLINE',
+      lastSeen: now,
+      agentConnected: true,
+    };
+
+    const shouldBroadcast =
+      !prev ||
+      hasMeaningfulChange(prev.snapshot, snapshot) ||
+      now - prev.lastBroadcastAt >= HEARTBEAT_BROADCAST_MS;
 
     const entry: Entry = {
       socket,
-      snapshot: {
-        serial: d.serial,
-        ip: d.ip,
-        alias: d.alias,
-        battery: d.battery,
-        isCharging: d.isCharging,
-        temperature: d.temperature,
-        wifiRssi: d.wifiRssi,
-        ...(d.screenOn !== undefined ? { screenOn: d.screenOn } : {}),
-        ...(d.ramUsedPct !== undefined ? { ramUsedPct: d.ramUsedPct } : {}),
-        ...(d.storageFreeGb !== undefined ? { storageFreeGb: d.storageFreeGb } : {}),
-        ...(d.wifiLinkMbps !== undefined ? { wifiLinkMbps: d.wifiLinkMbps } : {}),
-        ...(d.wifiFreqMhz !== undefined ? { wifiFreqMhz: d.wifiFreqMhz } : {}),
-        ...(d.volumePct !== undefined ? { volumePct: d.volumePct } : {}),
-        ...(d.brightnessPct !== undefined ? { brightnessPct: d.brightnessPct } : {}),
-        deviceType: this.profiles ? this.profiles.detect(d) : (d.deviceType ?? 'QUEST'),
-        ...(d.agentVersion !== undefined ? { agentVersion: d.agentVersion } : {}),
-        ...(d.manufacturer !== undefined ? { manufacturer: d.manufacturer } : {}),
-        ...(d.model !== undefined ? { model: d.model } : {}),
-        foregroundPackage: a.foregroundPackage,
-        kioskLocked: a.kioskLocked,
-        sdkConnected: a.sdkConnected,
-        status: 'ONLINE',
-        lastSeen: Date.now(),
-        agentConnected: true,
-      },
+      snapshot,
+      lastBroadcastAt: shouldBroadcast ? now : prev.lastBroadcastAt,
     };
     this.entries.set(d.serial, entry);
     if (!prev || prev.snapshot.alias !== entry.snapshot.alias || prev.snapshot.ip !== entry.snapshot.ip) {
@@ -97,7 +139,7 @@ export class DeviceRegistry extends EventEmitter {
       prev.socket.close(1008, 'replaced by newer connection');
     }
 
-    this.emit('update', entry.snapshot);
+    this.emit('update', entry.snapshot, shouldBroadcast);
     return entry.snapshot;
   }
 
@@ -107,7 +149,8 @@ export class DeviceRegistry extends EventEmitter {
       if (entry.socket !== socket) continue;
       entry.socket = null;
       entry.snapshot = { ...entry.snapshot, status: 'OFFLINE', agentConnected: false };
-      this.emit('update', entry.snapshot);
+      entry.lastBroadcastAt = Date.now();
+      this.emit('update', entry.snapshot, true);
     }
   }
 
@@ -158,6 +201,7 @@ export class DeviceRegistry extends EventEmitter {
         if (!d?.serial) continue;
         this.entries.set(d.serial, {
           socket: null,
+          lastBroadcastAt: 0,
           snapshot: {
             ...d,
             deviceType: d.deviceType || 'QUEST',
@@ -173,6 +217,25 @@ export class DeviceRegistry extends EventEmitter {
   }
 
   private savePersisted(): void {
+    if (!this.persistPath || this.saveTimer) return;
+    const targetPath = this.persistPath;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      const data = this.list().map((d) => ({
+        ...d,
+        status: 'OFFLINE' as const,
+        agentConnected: false,
+        sdkConnected: false,
+      }));
+      void fs.promises
+        .mkdir(path.dirname(targetPath), { recursive: true })
+        .then(() => fs.promises.writeFile(targetPath, JSON.stringify(data, null, 2), 'utf8'))
+        .catch(() => undefined);
+    }, 500);
+    this.saveTimer.unref();
+  }
+
+  private flushPersistedSync(): void {
     if (!this.persistPath) return;
     try {
       fs.mkdirSync(path.dirname(this.persistPath), { recursive: true });
@@ -193,7 +256,8 @@ export class DeviceRegistry extends EventEmitter {
     for (const entry of this.entries.values()) {
       if (entry.snapshot.status === 'ONLINE' && now - entry.snapshot.lastSeen > this.offlineMs) {
         entry.snapshot = { ...entry.snapshot, status: 'OFFLINE' };
-        this.emit('update', entry.snapshot);
+        entry.lastBroadcastAt = now;
+        this.emit('update', entry.snapshot, true);
       }
     }
   }

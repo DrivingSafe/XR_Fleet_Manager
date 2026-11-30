@@ -108,6 +108,7 @@ export const COMMAND_ACTIONS = [
   'WAKE_UP',
   'SLEEP',
   'SET_KEEP_AWAKE',
+  'SET_GUARDIAN',
   'SET_ATTENTION',
   'CLOSE_POPUPS',
   'REBOOT_DEVICE',
@@ -141,6 +142,8 @@ export interface CommandParams {
   height?: number;
   /** SET_MIRROR: JPEG 품질 1~100 (기본 50) */
   quality?: number;
+  /** SET_MIRROR: 양안(true) 전송 여부. 기본 false(좌안 단안만 크롭 전송해 대역폭 절감) */
+  stereo?: boolean;
   /** SET_ALIAS: 기기 별칭 변경 */
   alias?: string;
   /** SET_VOLUME: 미디어 볼륨 0~100 (%) */
@@ -228,6 +231,7 @@ export const EXECUTION_MATRIX: Record<CommandAction, ExecutionPath> = {
   WAKE_UP: 'AGENT_THEN_ADB',
   SLEEP: 'AGENT_THEN_ADB',
   SET_KEEP_AWAKE: 'AGENT_THEN_ADB',
+  SET_GUARDIAN: 'ADB_PREFERRED',
   SET_ATTENTION: 'AGENT_ONLY',
   CLOSE_POPUPS: 'ADB_PREFERRED',
   REBOOT_DEVICE: 'ADB_PREFERRED',
@@ -262,6 +266,10 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
       return params.enabled === false
         ? 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000'
         : 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000; input keyevent KEYCODE_WAKEUP';
+    case 'SET_GUARDIAN':
+      return params.enabled === false
+        ? 'setprop debug.oculus.guardian_pause 1 && echo "guardian=off (pause=$(getprop debug.oculus.guardian_pause))"'
+        : 'setprop debug.oculus.guardian_pause 0 && echo "guardian=on (pause=$(getprop debug.oculus.guardian_pause))"';
     case 'CLOSE_POPUPS':
       return params.goHome
         ? 'am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1; input keyevent KEYCODE_HOME'
@@ -361,6 +369,7 @@ function isParamsObj(p: unknown): boolean {
     (p.width === undefined || isNum(p.width)) &&
     (p.height === undefined || isNum(p.height)) &&
     (p.quality === undefined || isNum(p.quality)) &&
+    (p.stereo === undefined || isBool(p.stereo)) &&
     (p.alias === undefined || isStr(p.alias))
   );
 }
