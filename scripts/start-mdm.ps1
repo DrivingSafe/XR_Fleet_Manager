@@ -196,7 +196,29 @@ if ($Pull -and (Test-Path (Join-Path $Root ".git"))) {
     Write-Host "[1/5] 빠른 시작 모드 (원격 업데이트 시 -Pull 옵션 사용)" -ForegroundColor DarkGray
 }
 
-# 2) Node.js 확인 및 npm install (ffmpeg-static 포함)
+# 2) Node.js 확인 및 PATH 보정 (npm.cmd는 실행되지만 cmd.exe 하위에서 "node"를 못 찾는 환경 방어)
+$nodeExe = $null
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if ($nodeCmd -and (Test-Path $nodeCmd.Source)) {
+    $nodeExe = $nodeCmd.Source
+} else {
+    $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+    $nodeCandidates = @(
+        $(if ($npmCmd) { Join-Path (Split-Path -Parent $npmCmd.Source) "node.exe" }),
+        "C:\Program Files\nodejs\node.exe",
+        "C:\Program Files (x86)\nodejs\node.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe"),
+        $(if ($env:NVM_SYMLINK) { Join-Path $env:NVM_SYMLINK "node.exe" })
+    )
+    foreach ($c in $nodeCandidates) {
+        if ($c -and (Test-Path $c)) { $nodeExe = $c; break }
+    }
+}
+if (-not $nodeExe) {
+    throw "Node.js (node.exe) 를 찾을 수 없습니다. https://nodejs.org 에서 LTS 버전을 설치한 뒤 PC(또는 터미널)를 다시 열어주세요."
+}
+$nodeDir = Split-Path -Parent $nodeExe
+$env:PATH = "$nodeDir;$env:PATH"
 if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
     throw "Node.js (npm) 가 설치되어 있지 않습니다. https://nodejs.org 에서 LTS 버전을 설치해 주세요."
 }
