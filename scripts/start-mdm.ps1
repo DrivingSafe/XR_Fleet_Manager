@@ -203,15 +203,23 @@ if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
 
 foreach ($dir in @("control-server", "admin-dashboard")) {
     $full = Join-Path $Root $dir
-    $needInstall = -not (Test-Path (Join-Path $full "node_modules"))
-    if ($dir -eq "control-server" -and -not (Test-Path (Join-Path $full "node_modules\ffmpeg-static"))) {
-        $needInstall = $true
-    }
+    $binCheck = if ($dir -eq "control-server") { "node_modules\.bin\tsc.cmd" } else { "node_modules\.bin\vite.cmd" }
+    $needInstall = (-not (Test-Path (Join-Path $full "node_modules"))) -or (-not (Test-Path (Join-Path $full $binCheck)))
     if ($needInstall) {
         Write-Host "[2/5] $dir 패키지 설치 중..." -ForegroundColor Yellow
         Push-Location $full
-        npm install
-        Pop-Location
+        try {
+            npm install
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  -> $dir 기본 설치 실패 (사내망/프록시로 인한 postinstall 차단 가능). --ignore-scripts 옵션으로 재시도..." -ForegroundColor DarkYellow
+                npm install --ignore-scripts
+                if ($LASTEXITCODE -ne 0) {
+                    throw "$dir 패키지 설치(npm install)에 실패했습니다. 네트워크/프록시 설정을 확인해 주세요."
+                }
+            }
+        } finally {
+            Pop-Location
+        }
     }
 }
 
@@ -259,17 +267,31 @@ function Test-NeedBuild($srcDir, $distFile) {
 }
 
 if (-not $Dev) {
-    if (Test-NeedBuild (Join-Path $serverDir "src") (Join-Path $serverDir "dist\index.js")) {
+    $serverEntry = Join-Path $serverDir "dist\index.js"
+    if (Test-NeedBuild (Join-Path $serverDir "src") $serverEntry) {
         Write-Host "  -> control-server 최신 프로덕션 빌드 생성 중..." -ForegroundColor Yellow
         Push-Location $serverDir
-        npm run build
-        Pop-Location
+        try {
+            npm run build
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $serverEntry)) {
+                throw "control-server 빌드(npm run build)에 실패해 dist\index.js 가 생성되지 않았습니다."
+            }
+        } finally {
+            Pop-Location
+        }
     }
-    if (Test-NeedBuild (Join-Path $dashDir "src") (Join-Path $dashDir "dist\index.html")) {
+    $dashEntry = Join-Path $dashDir "dist\index.html"
+    if (Test-NeedBuild (Join-Path $dashDir "src") $dashEntry) {
         Write-Host "  -> admin-dashboard 최신 프로덕션 빌드 생성 중..." -ForegroundColor Yellow
         Push-Location $dashDir
-        npm run build
-        Pop-Location
+        try {
+            npm run build
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dashEntry)) {
+                throw "admin-dashboard 빌드(npm run build)에 실패해 dist\index.html 이 생성되지 않았습니다."
+            }
+        } finally {
+            Pop-Location
+        }
     }
 }
 
