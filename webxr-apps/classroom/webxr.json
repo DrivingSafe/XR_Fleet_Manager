@@ -1,0 +1,9 @@
+{
+  "id": "classroom",
+  "name": "XR 공동 실습실",
+  "description": "오프라인 LAN 다중 교육생 WebXR 실습 공간",
+  "httpsPort": 8443,
+  "httpPort": 8081,
+  "entryPath": "/",
+  "adminPath": "/admin"
+}

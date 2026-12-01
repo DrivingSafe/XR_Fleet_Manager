@@ -837,7 +837,7 @@ class AgentForegroundService :
         return CommandResult.success("volume set to ${pct}% ($target/$maxVol)")
     }
 
-    /** SET_BRIGHTNESS: 화면 밝기 0~100% 설정 (WRITE_SETTINGS 미부여 시 FAILED → ADB 폴백) */
+    /** SET_BRIGHTNESS: 화면 밝기 0~100% 설정 (Android 12L+ screen_brightness_float 동시 반영) */
     private fun doSetBrightness(params: JSONObject): CommandResult {
         val pct = params.intOrNull("brightnessPct")?.coerceIn(0, 100)
             ?: return CommandResult.failed("brightnessPct (0..100) required")
@@ -845,12 +845,16 @@ class AgentForegroundService :
             return CommandResult.failed("WRITE_SETTINGS not granted; fallback required")
         }
         val raw = Math.round((pct / 100.0) * 255).toInt().coerceIn(0, 255)
+        val floatVal = (pct / 100.0f).coerceIn(0.0f, 1.0f)
         Settings.System.putInt(
             contentResolver,
             Settings.System.SCREEN_BRIGHTNESS_MODE,
             Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
         )
         Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, raw)
+        runCatching {
+            Settings.System.putFloat(contentResolver, "screen_brightness_float", floatVal)
+        }
         if (pct > 0 && softSleeping) {
             softSleeping = false
             config.savedBrightnessBeforeSleep = -1
@@ -1055,6 +1059,9 @@ class AgentForegroundService :
             Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
         )
         Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 0)
+        runCatching {
+            Settings.System.putFloat(contentResolver, "screen_brightness_float", 0.0f)
+        }
         syncPowerState()
         return CommandResult.success("소프트 절전(백라이트 최저) 전환 완료")
     }
@@ -1096,6 +1103,9 @@ class AgentForegroundService :
                     Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
                 )
                 Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, restoreRaw)
+                runCatching {
+                    Settings.System.putFloat(contentResolver, "screen_brightness_float", restoreRaw / 255.0f)
+                }
             }
         }
         config.savedBrightnessBeforeSleep = -1
@@ -1107,7 +1117,8 @@ class AgentForegroundService :
                 PowerManager.ON_AFTER_RELEASE,
             "QuestMdm:WakeUp",
         )
-        wl.acquire(5_000L)
+        // 미착용 상태에서도 바로 다시 꺼지지 않도록 60초간 화면 유지
+        wl.acquire(60_000L)
 
         return if (wasInteractive) {
             CommandResult.success("화면 깨우기 완료 (암전 해제)")

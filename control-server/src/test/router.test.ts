@@ -130,10 +130,8 @@ test('Agent 오프라인(소켓 없음) → 마지막 IP 로 ADB 폴백', async 
   const [r] = await t.router.dispatch({ target: 'S1', action: 'WAKE_UP' });
   assert.equal(r.agentOutcome, 'OFFLINE');
   assert.equal(r.route, 'ADB');
-  assert.equal(
-    t.adbCalls[0].shell,
-    'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; input keyevent KEYCODE_WAKEUP',
-  );
+  assert.match(t.adbCalls[0].shell, /com\.oculus\.vrpowermanager\.prox_close/);
+  assert.match(t.adbCalls[0].shell, /KEYCODE_WAKEUP/);
 });
 
 test('IP 미확보(0.0.0.0) → ADB 시도하지 않고 사유 반환', async () => {

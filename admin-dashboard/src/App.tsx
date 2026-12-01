@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CommandRequest, DeviceSnapshot } from '@protocol';
-import BulkControlBar from './components/BulkControlBar';
+import BulkControlBar, { type WebXrAppInfo } from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
 import DeviceTile from './components/DeviceTile';
 import type { FrameViewMode } from './components/FrameView';
@@ -157,6 +157,7 @@ export default function App() {
   const [hostWifiInfo, setHostWifiInfo] = useState<HostWifiInfo | null>(null);
   const [loadingHostWifi, setLoadingHostWifi] = useState(false);
   const [apps, setApps] = useState<InstalledApp[]>([]);
+  const [webXrApps, setWebXrApps] = useState<WebXrAppInfo[]>([]);
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   const [latestAgentVersion, setLatestAgentVersion] = useState<string>('');
   const [filter, setFilter] = useState<FilterMode>('all');
@@ -332,6 +333,14 @@ export default function App() {
       .then((res) => (res.ok ? (res.json() as Promise<{ latestAgentVersion?: string }>) : null))
       .then((data) => {
         if (data?.latestAgentVersion) setLatestAgentVersion(data.latestAgentVersion);
+      })
+      .catch(() => {
+        /* ignore */
+      });
+    void fetch(`${API_URL}/api/webxr-apps`)
+      .then((res) => (res.ok ? (res.json() as Promise<{ apps?: WebXrAppInfo[] }>) : null))
+      .then((data) => {
+        if (Array.isArray(data?.apps)) setWebXrApps(data.apps);
       })
       .catch(() => {
         /* ignore */
@@ -961,6 +970,7 @@ export default function App() {
                     disabled={!connected}
                     gridMirror={gridMirror}
                     apps={apps}
+                    webXrApps={webXrApps}
                     onToggleGridMirror={toggleGridMirror}
                     onFetchApps={handleFetchApps}
                     onSend={send}
@@ -1102,6 +1112,7 @@ export default function App() {
                 disabled={!connected}
                 gridMirror={gridMirror}
                 apps={apps}
+                webXrApps={webXrApps}
                 onToggleGridMirror={toggleGridMirror}
                 onFetchApps={handleFetchApps}
                 onSend={send}

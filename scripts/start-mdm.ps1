@@ -245,6 +245,52 @@ foreach ($dir in @("control-server", "admin-dashboard")) {
     }
 }
 
+# WebXR 앱 목록 수집 (webxr-apps/*/package.json)
+$WebXrApps = @()
+$WebXrRoot = Join-Path $Root "webxr-apps"
+if (Test-Path $WebXrRoot) {
+    foreach ($appDir in (Get-ChildItem -Path $WebXrRoot -Directory -ErrorAction SilentlyContinue)) {
+        $pkgFile = Join-Path $appDir.FullName "package.json"
+        if (-not (Test-Path $pkgFile)) { continue }
+        $metaFile = Join-Path $appDir.FullName "webxr.json"
+        $meta = $null
+        if (Test-Path $metaFile) {
+            try { $meta = Get-Content $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $meta = $null }
+        }
+        $appId = if ($meta -and $meta.id) { [string]$meta.id } else { $appDir.Name }
+        $appName = if ($meta -and $meta.name) { [string]$meta.name } else { $appDir.Name }
+        $httpsPort = if ($meta -and $meta.httpsPort) { [int]$meta.httpsPort } else { 8443 }
+        $httpPort = if ($meta -and $meta.httpPort) { [int]$meta.httpPort } else { 8081 }
+        $WebXrApps += [pscustomobject]@{
+            Id        = $appId
+            Name      = $appName
+            Dir       = $appDir.FullName
+            HttpsPort = $httpsPort
+            HttpPort  = $httpPort
+        }
+    }
+}
+
+foreach ($wx in $WebXrApps) {
+    $wxModules = Join-Path $wx.Dir "node_modules"
+    if (-not (Test-Path $wxModules)) {
+        Write-Host "[2/5] WebXR 앱($($wx.Name)) 패키지 설치 중..." -ForegroundColor Yellow
+        Push-Location $wx.Dir
+        try {
+            npm install
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  -> $($wx.Name) 기본 설치 실패. --ignore-scripts 옵션으로 재시도..." -ForegroundColor DarkYellow
+                npm install --ignore-scripts
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "  -> 경고: WebXR 앱($($wx.Name)) npm install 실패 (건너뜀)" -ForegroundColor DarkYellow
+                }
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+}
+
 # 3) adb / scrcpy / ffmpeg 자동 확인 및 구성
 Write-Host "[3/5] 필수 도구 (adb, scrcpy, ffmpeg) 확인 중..." -ForegroundColor Yellow
 $tools = Ensure-ScrcpyAndAdb
@@ -255,8 +301,13 @@ if ($ffmpegOk) {
     Write-Host "  -> ffmpeg 미확인 (npm install 시 자동 구성됨)" -ForegroundColor DarkYellow
 }
 
-# 4) 포트 8080 / 5173 점유 확인 (기존 node 서버 재시작 시 깔끔히 교체)
-foreach ($checkPort in @(8080, 5173)) {
+# 4) 포트 8080 / 5173 및 WebXR 포트 점유 확인 (기존 node 서버 재시작 시 깔끔히 교체)
+$portsToCheck = @(8080, 5173)
+foreach ($wx in $WebXrApps) {
+    if ($wx.HttpsPort -gt 0 -and $portsToCheck -notcontains $wx.HttpsPort) { $portsToCheck += $wx.HttpsPort }
+    if ($wx.HttpPort -gt 0 -and $portsToCheck -notcontains $wx.HttpPort) { $portsToCheck += $wx.HttpPort }
+}
+foreach ($checkPort in $portsToCheck) {
     $conn = Get-NetTCPConnection -LocalPort $checkPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($conn) {
         $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
@@ -268,6 +319,21 @@ foreach ($checkPort in @(8080, 5173)) {
             $pname = if ($proc) { "$($proc.ProcessName) (PID $($proc.Id))" } else { "PID $($conn.OwningProcess)" }
             throw "포트 8080이 다른 프로세스($pname)에 의해 점유되어 있습니다. 종료 후 다시 실행해 주세요."
         }
+    }
+}
+
+function Start-WebXrApps {
+    if ($WebXrApps.Count -eq 0) { return }
+    New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+    foreach ($wx in $WebXrApps) {
+        if (-not (Test-Path (Join-Path $wx.Dir "node_modules"))) {
+            Write-Host "  -> WebXR 앱($($wx.Name)) node_modules 없음 (실행 생략)" -ForegroundColor DarkYellow
+            continue
+        }
+        $wxOut = Join-Path $LogsDir "webxr-$($wx.Id).log"
+        $wxErr = Join-Path $LogsDir "webxr-$($wx.Id).err.log"
+        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $wxOut -RedirectStandardError $wxErr -ArgumentList "-NoProfile", "-Command", "cd '$($wx.Dir)'; `$env:HTTPS_PORT='$($wx.HttpsPort)'; `$env:HTTP_PORT='$($wx.HttpPort)'; npm start"
+        Write-Host "  -> WebXR 앱 시작: $($wx.Name) (https://localhost:$($wx.HttpsPort), 관리자 http://localhost:$($wx.HttpPort)/admin)" -ForegroundColor Green
     }
 }
 
@@ -316,6 +382,8 @@ if (-not $Dev) {
         }
     }
 }
+
+Start-WebXrApps
 
 if ($Dev) {
     if ($Background) {

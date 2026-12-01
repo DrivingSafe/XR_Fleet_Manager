@@ -1,0 +1,16 @@
+{
+  "name": "quest-lan-webxr-classroom",
+  "version": "1.0.0",
+  "description": "Offline LAN WebXR Classroom PoC for Meta Quest & Instructor Tablet/PC",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "selfsigned": "^2.4.1",
+    "three": "^0.170.0",
+    "ws": "^8.18.0"
+  }
+}

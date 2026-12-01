@@ -258,6 +258,56 @@ app.get('/api/device-profiles', (_req, res) => {
   res.json({ profiles: profiles.list() });
 });
 
+app.get('/api/webxr-apps', (_req, res) => {
+  const rootDir = path.resolve(__dirname, '../../webxr-apps');
+  const apps: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    url: string;
+    adminUrl?: string;
+    httpsPort: number;
+    httpPort: number;
+  }> = [];
+  try {
+    if (fs.existsSync(rootDir)) {
+      for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const appPath = path.join(rootDir, entry.name);
+        const metaPath = path.join(appPath, 'webxr.json');
+        const pkgPath = path.join(appPath, 'package.json');
+        if (!fs.existsSync(metaPath) && !fs.existsSync(pkgPath)) continue;
+        let meta: Record<string, unknown> = {};
+        if (fs.existsSync(metaPath)) {
+          try {
+            meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Record<string, unknown>;
+          } catch {
+            /* ignore invalid webxr.json */
+          }
+        }
+        const id = typeof meta.id === 'string' && meta.id ? meta.id : entry.name;
+        const name = typeof meta.name === 'string' && meta.name ? meta.name : entry.name;
+        const httpsPort = typeof meta.httpsPort === 'number' ? meta.httpsPort : 8443;
+        const httpPort = typeof meta.httpPort === 'number' ? meta.httpPort : 8081;
+        const entryPath = typeof meta.entryPath === 'string' ? meta.entryPath : '/';
+        const adminPath = typeof meta.adminPath === 'string' ? meta.adminPath : undefined;
+        apps.push({
+          id,
+          name,
+          description: typeof meta.description === 'string' ? meta.description : undefined,
+          url: `https://localhost:${httpsPort}${entryPath === '/' ? '' : entryPath}`,
+          adminUrl: adminPath ? `http://localhost:${httpPort}${adminPath}` : undefined,
+          httpsPort,
+          httpPort,
+        });
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  res.json({ apps });
+});
+
 app.delete('/api/devices/:serial', (req, res) => {
   const ok = registry.remove(req.params.serial);
   if (!ok) {

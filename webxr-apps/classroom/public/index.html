@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>XR 실습실 · 교육생 화면</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body class="trainee-page">
+  <div id="xr-canvas-wrap" aria-label="3D WebXR 실습 공간"></div>
+
+  <!-- Top Stage & Connection Banner -->
+  <header class="trainee-topbar">
+    <div id="stage-banner" class="stage-banner">
+      <div class="stage-banner-head">
+        <span id="ui-step-chip" class="step-chip">단계 2 / 4</span>
+        <span id="ui-freeze-chip" class="freeze-chip" hidden>강사 조작 일시정지</span>
+        <span id="ui-stage-title" class="stage-title-text">개인 네모 조작 실습</span>
+      </div>
+      <p id="ui-stage-notice" class="stage-notice-text">실습 서버에 연결하고 있습니다...</p>
+    </div>
+
+    <div class="top-right-status">
+      <div class="conn-pill" title="로컬 와이파이 동기화 상태">
+        <span id="conn-dot" class="status-dot"></span>
+        <span id="conn-text">연결 중</span>
+      </div>
+      <a href="/admin" class="conn-pill" title="강사용 진행 컨트롤 화면 열기">강사 콘솔</a>
+    </div>
+  </header>
+
+  <!-- Initial Join Dialog (Easy to tap on Meta Quest 2D Browser before entering VR) -->
+  <div id="join-backdrop" class="join-backdrop">
+    <form id="join-form" class="join-dialog">
+      <h1>XR 공동 실습실 입장</h1>
+      <p class="join-desc">
+        이름과 내 네모 색상을 선택한 뒤 입장하세요. 메타 퀘스트에서는 입장 후 하단의 <strong>메타 퀘스트 VR 시작</strong> 버튼을 누르면 몰입 모드로 전환됩니다.
+      </p>
+
+      <div id="https-warning" class="roster-empty" style="margin-bottom: 14px; border-color: #cf222e; color: #cf222e;" hidden>
+        현재 일반 HTTP로 접속되어 WebXR 및 마이크 권한이 제한됩니다.
+        <div style="margin-top: 8px;">
+          <a id="https-redirect-link" href="#" class="btn btn-primary" style="width: 100%;">보안 HTTPS 주소로 즉시 이동</a>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label for="input-name">교육생 표시 이름</label>
+        <input id="input-name" class="text-input" type="text" maxlength="16" placeholder="예: 김민수, 1조 홍길동" autocomplete="off" required />
+      </div>
+
+      <div class="field-group">
+        <label>내 네모(큐브) 색상</label>
+        <div id="join-color-swatches" class="color-swatches"></div>
+      </div>
+
+      <div class="join-actions">
+        <button type="submit" class="btn btn-primary">실습 공간 입장하기</button>
+      </div>
+
+      <div class="join-footer-link">
+        <span>PC·태블릿 진행자이신가요?</span>
+        <a href="/admin">강사 컨트롤 데스크 열기</a>
+      </div>
+    </form>
+  </div>
+
+  <!-- Bottom Stack: Control Hint + Action Dock (Never Overlaps) -->
+  <div class="trainee-bottom-stack">
+    <div id="controls-help" class="controls-help-strip">
+      퀘스트 VR: 트리거로 내 네모 집기 · 왼쪽 스틱 이동 · 오른쪽 스틱 높이/회전 &nbsp;|&nbsp; PC: 내 네모 드래그 또는 WASD · Q/E(높이) · R(회전)
+    </div>
+
+    <nav class="trainee-dock" aria-label="실습 도구 모음">
+      <button id="btn-enter-vr" type="button" class="btn btn-xr" disabled>WebXR 확인 중...</button>
+
+      <button id="btn-mic" type="button" class="btn btn-dark">
+        <span id="mic-label">마이크 켜기</span>
+        <span class="mic-meter" aria-hidden="true">
+          <span id="mic-meter-fill" class="mic-meter-fill"></span>
+        </span>
+      </button>
+
+      <button id="btn-sig-hand" type="button" class="btn btn-dark" data-signal="hand">✋ 질문 손들기</button>
+      <button id="btn-sig-check" type="button" class="btn btn-dark" data-signal="check">✓ 실습 완료</button>
+      <button id="btn-sig-help" type="button" class="btn btn-dark" data-signal="help">! 도움 요청</button>
+      <button id="btn-summon-cube" type="button" class="btn btn-dark">내 네모 앞으로 호출</button>
+    </nav>
+  </div>
+
+  <div id="toast" class="toast-msg" hidden></div>
+
+  <script type="module" src="/js/trainee.js"></script>
+</body>
+</html>

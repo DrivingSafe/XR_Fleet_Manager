@@ -6,6 +6,7 @@ logs/
 _handoff/
 *.log
 .env
+certs/
 
 # Android / Gradle
 .gradle/

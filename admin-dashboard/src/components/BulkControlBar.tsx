@@ -3,6 +3,16 @@ import type { CommandRequest } from '@protocol';
 import type { InstalledApp } from '../hooks/useQuestSocket';
 import AppPicker, { type FavoriteApp } from './AppPicker';
 
+export interface WebXrAppInfo {
+  id: string;
+  name: string;
+  description?: string;
+  url: string;
+  adminUrl?: string;
+  httpsPort: number;
+  httpPort: number;
+}
+
 interface Props {
   targetLabel: string;
   targetCount: number;
@@ -10,6 +20,7 @@ interface Props {
   disabled: boolean;
   gridMirror: boolean;
   apps: InstalledApp[];
+  webXrApps?: WebXrAppInfo[];
   onToggleGridMirror: () => void;
   onFetchApps: () => Promise<InstalledApp[]>;
   onSend: (req: Omit<CommandRequest, 'target'>) => void;
@@ -80,6 +91,7 @@ export default function BulkControlBar({
   disabled,
   gridMirror,
   apps,
+  webXrApps = [],
   onToggleGridMirror,
   onFetchApps,
   onSend,
@@ -329,6 +341,24 @@ export default function BulkControlBar({
       {webXrOpen && (
         <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2 text-xs">
           <span className="shrink-0 font-semibold text-sky-300">🌐 WebXR</span>
+          {webXrApps.length > 0 && (
+            <select
+              value={webXrApps.find((a) => a.url === trimmedWebXr)?.id ?? ''}
+              onChange={(e) => {
+                const chosen = webXrApps.find((a) => a.id === e.target.value);
+                if (chosen) setWebXrUrl(chosen.url);
+              }}
+              title="webxr-apps/ 폴더에서 자동 감지된 WebXR 앱 선택"
+              className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 outline-none focus:border-sky-400"
+            >
+              {webXrApps.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} (:{a.httpsPort})
+                </option>
+              ))}
+              {!webXrApps.some((a) => a.url === trimmedWebXr) && <option value="">직접 입력</option>}
+            </select>
+          )}
           <input
             value={webXrUrl}
             onChange={(e) => setWebXrUrl(e.target.value)}

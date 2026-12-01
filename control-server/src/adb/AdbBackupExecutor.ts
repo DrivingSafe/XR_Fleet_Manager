@@ -173,8 +173,9 @@ export class AdbBackupExecutor implements AdbExecutor {
       try {
         stream = await this.client.getDevice(deviceId).shell(shellCommand);
       } catch {
-        // 기기 재연결 등으로 기존 ADB 세션이 끊긴 경우 1회 재연결 시도
+        // 기기 재연결 또는 offline 세션인 경우 disconnect 후 깨끗하게 재연결
         this.connectedIps.delete(ip);
+        await this.client.disconnect(ip, this.devicePort).catch(() => undefined);
         await this.client.connect(ip, this.devicePort);
         this.connectedIps.add(ip);
         stream = await this.client.getDevice(deviceId).shell(shellCommand);

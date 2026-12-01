@@ -273,10 +273,11 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
       if (params.brightnessPct === undefined || !Number.isFinite(params.brightnessPct)) return null;
       const clamped = Math.min(100, Math.max(0, params.brightnessPct));
       const raw = Math.round((clamped / 100) * 255);
-      return `settings put system screen_brightness_mode 0 && settings put system screen_brightness ${raw}`;
+      const frac = (clamped / 100).toFixed(2);
+      return `cmd display set-brightness ${frac} 2>/dev/null; settings put system screen_brightness_mode 0 && settings put system screen_brightness ${raw} && settings put system screen_brightness_float ${frac}`;
     }
     case 'WAKE_UP':
-      return 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; input keyevent KEYCODE_WAKEUP';
+      return 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; input keyevent KEYCODE_WAKEUP; settings put system screen_off_timeout 1800000 >/dev/null 2>&1; am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1';
     case 'SLEEP':
       return 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; input keyevent KEYCODE_SLEEP';
     case 'SET_KEEP_AWAKE':
