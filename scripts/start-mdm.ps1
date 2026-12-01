@@ -332,7 +332,9 @@ function Start-WebXrApps {
         }
         $wxOut = Join-Path $LogsDir "webxr-$($wx.Id).log"
         $wxErr = Join-Path $LogsDir "webxr-$($wx.Id).err.log"
-        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $wxOut -RedirectStandardError $wxErr -ArgumentList "-NoProfile", "-Command", "cd '$($wx.Dir)'; `$env:HTTPS_PORT='$($wx.HttpsPort)'; `$env:HTTP_PORT='$($wx.HttpPort)'; npm start"
+        $entryJs = Join-Path $wx.Dir "server.js"
+        $runCmd = if (Test-Path $entryJs) { "& '$nodeExe' server.js" } else { "npm.cmd start" }
+        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $wxOut -RedirectStandardError $wxErr -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "cd '$($wx.Dir)'; `$env:HTTPS_PORT='$($wx.HttpsPort)'; `$env:HTTP_PORT='$($wx.HttpPort)'; $runCmd"
         Write-Host "  -> WebXR 앱 시작: $($wx.Name) (https://localhost:$($wx.HttpsPort), 관리자 http://localhost:$($wx.HttpPort)/admin)" -ForegroundColor Green
     }
 }
