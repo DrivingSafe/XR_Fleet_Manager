@@ -126,6 +126,10 @@ class FakeQuest {
         if (p.enableKiosk !== undefined) this.kiosk = p.enableKiosk;
         this.sdk = true;
         return ['SUCCESS', `launched ${this.fg}`];
+      case 'OPEN_URL':
+        this.fg = 'com.oculus.browser';
+        if (p.enableKiosk !== undefined) this.kiosk = p.enableKiosk;
+        return ['SUCCESS', `opened ${p.url ?? ''}`];
       case 'STOP_APP':
         this.kiosk = false;
         return ['UNSUPPORTED', 'kiosk released; no SDK link — use ADB force-stop'];

@@ -97,6 +97,7 @@ export interface TelemetryMessage {
 
 export const COMMAND_ACTIONS = [
   'LAUNCH_APP',
+  'OPEN_URL',
   'STOP_APP',
   'SET_KIOSK',
   'SET_MIRROR',
@@ -132,6 +133,12 @@ export interface CommandParams {
   enableKiosk?: boolean;
   /** LAUNCH_APP: 선택. Unity SDK 연결 시 해당 씬 인덱스로 전환 */
   sceneIndex?: number;
+  /** OPEN_URL: 브라우저로 열 WebXR / 웹 주소 (예: https://10.130.45.137:8443) */
+  url?: string;
+  /** OPEN_URL: Agent 내장 http://localhost:29080 보안 터널로 자체서명 인증서 경고 우회 여부 (기본 true) */
+  useLocalTunnel?: boolean;
+  /** OPEN_URL: URL 쿼리에 ?name=<기기별칭>&autojoin=1 자동 부착 여부 (기본 true) */
+  appendAlias?: boolean;
   /** SET_MIRROR: 미러링 활성 여부 */
   enabled?: boolean;
   /** SET_MIRROR: 초당 프레임 (기본 1, 집중 보기 10) */
@@ -220,6 +227,7 @@ export type ExecutionPath =
 
 export const EXECUTION_MATRIX: Record<CommandAction, ExecutionPath> = {
   LAUNCH_APP: 'AGENT_THEN_ADB',
+  OPEN_URL: 'AGENT_THEN_ADB',
   STOP_APP: 'AGENT_THEN_ADB',
   SET_KIOSK: 'AGENT_ONLY',
   SET_MIRROR: 'AGENT_ONLY',
@@ -244,6 +252,15 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
   switch (action) {
     case 'LAUNCH_APP':
       return pkg ? `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1` : null;
+    case 'OPEN_URL': {
+      const rawUrl = params.url?.trim();
+      if (!rawUrl || !/^https?:\/\/[^\s'"]+$/i.test(rawUrl)) return null;
+      const safe = rawUrl.replace(/'/g, `'\\''`);
+      const autoBypass = /^https:/i.test(rawUrl)
+        ? '; (sleep 2.5; input text thisisunsafe) >/dev/null 2>&1 &'
+        : '';
+      return `am start -a android.intent.action.VIEW -d '${safe}' --es com.android.browser.application_id com.questmdm.agent com.oculus.browser${autoBypass}`;
+    }
     case 'STOP_APP':
       return pkg ? `am force-stop ${pkg}` : null;
     case 'SET_VOLUME': {
@@ -370,7 +387,10 @@ function isParamsObj(p: unknown): boolean {
     (p.height === undefined || isNum(p.height)) &&
     (p.quality === undefined || isNum(p.quality)) &&
     (p.stereo === undefined || isBool(p.stereo)) &&
-    (p.alias === undefined || isStr(p.alias))
+    (p.alias === undefined || isStr(p.alias)) &&
+    (p.url === undefined || isStr(p.url)) &&
+    (p.useLocalTunnel === undefined || isBool(p.useLocalTunnel)) &&
+    (p.appendAlias === undefined || isBool(p.appendAlias))
   );
 }
 

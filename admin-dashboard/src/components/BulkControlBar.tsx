@@ -19,12 +19,35 @@ type KioskMode = 'keep' | 'on' | 'off';
 
 const LS_KEY = 'questmdm.packageName';
 const FAV_KEY = 'questmdm.favoriteApps';
+const WEBXR_OPEN_KEY = 'questmdm.webxrOpen';
+const WEBXR_URL_KEY = 'questmdm.webxrUrl';
+const WEBXR_TUNNEL_KEY = 'questmdm.webxrTunnel';
+const WEBXR_ALIAS_KEY = 'questmdm.webxrAlias';
 
 const safeGet = (): string => {
   try {
     return localStorage.getItem(LS_KEY) ?? '';
   } catch {
     return '';
+  }
+};
+
+const safeGetBool = (key: string, fallback: boolean): boolean => {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  } catch {
+    /* ignore */
+  }
+  return fallback;
+};
+
+const safeGetWebXrUrl = (): string => {
+  try {
+    return localStorage.getItem(WEBXR_URL_KEY) ?? 'https://localhost:8443';
+  } catch {
+    return 'https://localhost:8443';
   }
 };
 
@@ -68,6 +91,10 @@ export default function BulkControlBar({
   const [volumePct, setVolumePct] = useState(50);
   const [brightnessPct, setBrightnessPct] = useState(80);
   const [loadingApps, setLoadingApps] = useState(false);
+  const [webXrOpen, setWebXrOpen] = useState(() => safeGetBool(WEBXR_OPEN_KEY, false));
+  const [webXrUrl, setWebXrUrl] = useState(safeGetWebXrUrl);
+  const [webXrTunnel, setWebXrTunnel] = useState(() => safeGetBool(WEBXR_TUNNEL_KEY, true));
+  const [webXrAlias, setWebXrAlias] = useState(() => safeGetBool(WEBXR_ALIAS_KEY, true));
 
   useEffect(() => {
     try {
@@ -76,6 +103,38 @@ export default function BulkControlBar({
       /* ignore */
     }
   }, [pkg]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WEBXR_OPEN_KEY, String(webXrOpen));
+    } catch {
+      /* ignore */
+    }
+  }, [webXrOpen]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WEBXR_URL_KEY, webXrUrl);
+    } catch {
+      /* ignore */
+    }
+  }, [webXrUrl]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WEBXR_TUNNEL_KEY, String(webXrTunnel));
+    } catch {
+      /* ignore */
+    }
+  }, [webXrTunnel]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WEBXR_ALIAS_KEY, String(webXrAlias));
+    } catch {
+      /* ignore */
+    }
+  }, [webXrAlias]);
 
   useEffect(() => {
     try {
@@ -112,6 +171,37 @@ export default function BulkControlBar({
   };
 
   const launch = () => launchPackage(trimmed);
+
+  const trimmedWebXr = webXrUrl.trim();
+  const launchWebXr = () => {
+    if (!trimmedWebXr) return;
+    const normalizedUrl = /^https?:\/\//i.test(trimmedWebXr) ? trimmedWebXr : `https://${trimmedWebXr}`;
+    onSend({
+      action: 'OPEN_URL',
+      params: {
+        url: normalizedUrl,
+        useLocalTunnel: webXrTunnel,
+        appendAlias: webXrAlias,
+        ...(kiosk !== 'keep' ? { enableKiosk: kiosk === 'on' } : {}),
+      },
+    });
+  };
+
+  const openWebXrAdmin = () => {
+    try {
+      const normalizedUrl = /^https?:\/\//i.test(trimmedWebXr)
+        ? trimmedWebXr
+        : `https://${trimmedWebXr || 'localhost:8443'}`;
+      const u = new URL(normalizedUrl);
+      if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') {
+        window.open(`http://${window.location.hostname}:8081/admin`, '_blank', 'noopener');
+      } else {
+        window.open(`${u.origin}/admin`, '_blank', 'noopener');
+      }
+    } catch {
+      window.open(`http://${window.location.hostname}:8081/admin`, '_blank', 'noopener');
+    }
+  };
 
   const reboot = () => {
     if (window.confirm(`${targetLabel} (${targetCount}대) 를 재부팅합니다. 계속할까요?`)) {
@@ -221,7 +311,89 @@ export default function BulkControlBar({
         >
           {gridMirror ? '📺 모니터링 켜짐' : '📺 모니터링'}
         </button>
+        <button
+          type="button"
+          className={`${btn} ${
+            webXrOpen
+              ? 'bg-sky-500 text-slate-950 hover:bg-sky-400'
+              : 'bg-slate-800 text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700'
+          }`}
+          onClick={() => setWebXrOpen((v) => !v)}
+          title="오프라인 WebXR 실습 주소를 모든 기기 브라우저에 인증서 경고 없이 동시 실행"
+        >
+          🌐 WebXR
+        </button>
       </div>
+
+      {/* WebXR 일괄 실행 바 */}
+      {webXrOpen && (
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2 text-xs">
+          <span className="shrink-0 font-semibold text-sky-300">🌐 WebXR</span>
+          <input
+            value={webXrUrl}
+            onChange={(e) => setWebXrUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !off && trimmedWebXr) {
+                e.preventDefault();
+                launchWebXr();
+              }
+            }}
+            spellCheck={false}
+            placeholder="https://localhost:8443 (자동으로 관제 PC IP 매칭)"
+            title="https://localhost:8443 으로 두면 각 HMD와 같은 대역의 관제 PC IP로 자동 변환됩니다. 별도 서버라면 https://10.x.x.x:8443 입력"
+            className="min-w-[14rem] flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-100 outline-none focus:border-sky-400 sm:max-w-xs"
+          />
+          <label
+            className="flex cursor-pointer items-center gap-1 rounded-md bg-slate-950/80 px-2 py-1 text-[11px] text-emerald-300 ring-1 ring-slate-800"
+            title="Agent v1.2.0 내장 http://localhost:29080 보안 터널을 통해 '고급 → 안전하지 않음으로 이동' 인증서 경고를 완전히 제거합니다"
+          >
+            <input
+              type="checkbox"
+              checked={webXrTunnel}
+              onChange={(e) => setWebXrTunnel(e.target.checked)}
+              className="h-3 w-3 rounded accent-emerald-400"
+            />
+            <span>🔒 인증서 경고 제거</span>
+          </label>
+          <label
+            className="flex cursor-pointer items-center gap-1 rounded-md bg-slate-950/80 px-2 py-1 text-[11px] text-slate-200 ring-1 ring-slate-800"
+            title="각 HMD 별칭(?name=No.1&autojoin=1)을 자동 전달해 교육생 이름 입력 단계를 생략합니다"
+          >
+            <input
+              type="checkbox"
+              checked={webXrAlias}
+              onChange={(e) => setWebXrAlias(e.target.checked)}
+              className="h-3 w-3 rounded accent-sky-400"
+            />
+            <span>🏷 기기명 자동입장</span>
+          </label>
+          <button
+            type="button"
+            disabled={off || !trimmedWebXr}
+            onClick={launchWebXr}
+            className={`${btn} bg-sky-500 font-semibold text-slate-950 hover:bg-sky-400`}
+          >
+            ▶ WebXR 일괄 열기
+          </button>
+          <button
+            type="button"
+            disabled={off}
+            onClick={() => onSend({ action: 'STOP_APP', params: { packageName: 'com.oculus.browser' } })}
+            className={`${btn} bg-slate-700 text-slate-100 hover:bg-slate-600`}
+            title="모든 대상 기기의 메타 퀘스트 브라우저 종료"
+          >
+            ■ 브라우저 종료
+          </button>
+          <button
+            type="button"
+            onClick={openWebXrAdmin}
+            className={`${btn} bg-slate-800 text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700`}
+            title="새 탭에서 WebXR 강사 컨트롤 데스크(/admin) 열기"
+          >
+            🎛 강사 콘솔
+          </button>
+        </div>
+      )}
 
       {/* 즐겨찾기 퀵 바 */}
       {favorites.length > 0 && (

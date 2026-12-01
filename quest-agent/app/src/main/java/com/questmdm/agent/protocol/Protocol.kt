@@ -22,6 +22,7 @@ object Protocol {
 
     object Action {
         const val LAUNCH_APP = "LAUNCH_APP"
+        const val OPEN_URL = "OPEN_URL"
         const val STOP_APP = "STOP_APP"
         const val SET_KIOSK = "SET_KIOSK"
         const val SET_MIRROR = "SET_MIRROR"

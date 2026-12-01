@@ -204,3 +204,27 @@ test('SET_GUARDIAN: Agent 를 거치지 않고 ADB 직행 (끄기=pause 1, 켜�
   assert.equal(onRes.success, true);
   assert.match(t.adbCalls[1].shell, /setprop debug\.oculus\.guardian_pause 0/);
 });
+
+test('OPEN_URL: Agent 성공 시 ADB 미사용, 구버전 Agent 실패 시 기기명 부착 + thisisunsafe ADB 폴백', async () => {
+  const ok = setup('SUCCESS');
+  const [r1] = await ok.router.dispatch({
+    target: 'S1',
+    action: 'OPEN_URL',
+    params: { url: 'https://10.130.45.137:8443', useLocalTunnel: true, appendAlias: true },
+  });
+  assert.equal(r1.route, 'AGENT');
+  assert.equal(r1.success, true);
+  assert.equal(ok.adbCalls.length, 0);
+
+  const fb = setup('FAILED');
+  const [r2] = await fb.router.dispatch({
+    target: 'S1',
+    action: 'OPEN_URL',
+    params: { url: 'https://10.130.45.137:8443', appendAlias: true },
+  });
+  assert.equal(r2.route, 'ADB');
+  assert.equal(r2.success, true);
+  assert.match(fb.adbCalls[0].shell, /com\.oculus\.browser/);
+  assert.match(fb.adbCalls[0].shell, /autojoin=1/);
+  assert.match(fb.adbCalls[0].shell, /thisisunsafe/);
+});

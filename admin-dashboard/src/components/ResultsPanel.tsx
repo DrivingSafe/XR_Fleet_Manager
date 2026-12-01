@@ -3,6 +3,7 @@ import type { CommandRun } from '../hooks/useQuestSocket';
 
 const ACTION_LABEL: Record<string, string> = {
   LAUNCH_APP: '앱 실행',
+  OPEN_URL: 'WebXR / 웹 열기',
   STOP_APP: '앱 종료',
   SET_KIOSK: '앱 고정',
   SET_MIRROR: '화면 미리보기',

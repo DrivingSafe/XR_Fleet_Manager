@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AdbExecutor } from '../adb/AdbBackupExecutor';
+import { pickMatchingLanIp } from '../adb/UsbProvisioner';
 import {
   COMMAND_ACK_TIMEOUT_MS,
   EXECUTION_MATRIX,
@@ -73,9 +74,10 @@ export class CommandRouter {
   private async executeOne(
     dev: DeviceSnapshot,
     action: CommandRequest['action'],
-    params: CommandParams,
+    rawParams: CommandParams,
   ): Promise<DeviceCommandResult> {
     const started = Date.now();
+    const params = this.normalizeParamsForDevice(dev, action, rawParams);
     const path = EXECUTION_MATRIX[action];
     const done = (
       route: DeviceCommandResult['route'],
@@ -160,8 +162,49 @@ export class CommandRouter {
     }
   }
 
-  /** STOP_APP 패키지 생략 시 현재 포그라운드 앱으로 보완 (보호 대상 시스템 패키지는 제외) */
+  /**
+   * OPEN_URL 에서 호스트가 localhost / 127.0.0.1 / auto 로 들어온 경우
+   * 대상 기기 대역과 일치하는 관제 PC의 LAN IP 로 자동 치환한다.
+   */
+  private normalizeParamsForDevice(
+    dev: DeviceSnapshot,
+    action: CommandRequest['action'],
+    params: CommandParams,
+  ): CommandParams {
+    if (action !== 'OPEN_URL' || !params.url) return params;
+    try {
+      const u = new URL(params.url.trim());
+      if (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === 'auto') {
+        const lanIp = pickMatchingLanIp(isUsableIp(dev.ip) ? dev.ip : undefined);
+        if (lanIp) {
+          u.hostname = lanIp;
+          return { ...params, url: u.toString() };
+        }
+      }
+    } catch {
+      /* 유효하지 않은 URL 은 하위 검증에서 실패 처리 */
+    }
+    return params;
+  }
+
+  /**
+   * - STOP_APP 패키지 생략 시 현재 포그라운드 앱으로 보완 (보호 대상 시스템 패키지는 제외)
+   * - OPEN_URL ADB 폴백 시 기기 별칭(?name=<alias>&autojoin=1)을 URL 쿼리에 부착
+   */
   private resolveAdbParams(dev: DeviceSnapshot, action: string, params: CommandParams): CommandParams {
+    if (action === 'OPEN_URL' && params.url) {
+      if (params.appendAlias === false || !dev.alias) return params;
+      try {
+        const u = new URL(params.url);
+        if (!u.searchParams.has('name')) {
+          u.searchParams.set('name', dev.alias);
+          u.searchParams.set('autojoin', '1');
+        }
+        return { ...params, url: u.toString() };
+      } catch {
+        return params;
+      }
+    }
     if (action !== 'STOP_APP' || params.packageName) return params;
     const fg = dev.foregroundPackage;
     const prefixes = this.profiles?.get(dev.deviceType).protectedPrefixes ?? PROTECTED_PREFIXES;

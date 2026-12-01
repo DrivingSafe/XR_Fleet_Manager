@@ -15,6 +15,7 @@ import android.graphics.PixelFormat
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -25,6 +26,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
+import android.provider.Browser
 import android.provider.Settings
 import android.util.Base64
 import android.util.Log
@@ -45,6 +47,7 @@ import com.questmdm.agent.protocol.Protocol.booleanOrNull
 import com.questmdm.agent.protocol.Protocol.intOrNull
 import com.questmdm.agent.protocol.Protocol.stringOrNull
 import com.questmdm.agent.watchdog.SoftKioskManager
+import com.questmdm.agent.webxr.WebXrTunnelServer
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -59,6 +62,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Socket
 import java.net.URI
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
@@ -122,6 +126,7 @@ class AgentForegroundService :
     private lateinit var kiosk: SoftKioskManager
     private lateinit var sdkServer: LocalSdkServer
     private lateinit var screenCapture: ScreenCapture
+    private val webXrTunnel = WebXrTunnelServer()
 
     private lateinit var connectivity: ConnectivityManager
     private lateinit var wifiManager: WifiManager
@@ -252,6 +257,7 @@ class AgentForegroundService :
         hideAttentionOverlay()
         clearPowerOverlays()
         screenCapture.release()
+        webXrTunnel.stop()
         kiosk.stop()
         sdkServer.stop()
         networkCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
@@ -621,6 +627,7 @@ class AgentForegroundService :
         try {
             when (action) {
                 Protocol.Action.LAUNCH_APP -> doLaunchApp(params, reply)
+                Protocol.Action.OPEN_URL -> reply(doOpenUrl(params))
                 Protocol.Action.STOP_APP -> reply(doStopApp(params))
                 Protocol.Action.SET_KIOSK -> reply(doSetKiosk(params))
                 Protocol.Action.SET_MIRROR -> doSetMirror(params, reply)
@@ -670,6 +677,83 @@ class AgentForegroundService :
         if (!kiosk.launchApp(pkg)) return reply(CommandResult.failed("no launchable activity / startActivity failed"))
 
         verifyLaunch(pkg, System.currentTimeMillis(), reply)
+    }
+
+    /**
+     * OPEN_URL
+     *  - 기본값으로 WebXrTunnelServer(http://localhost:29080)를 통해 자체 서명 HTTPS 인증서 경고를 우회하고
+     *    Meta Quest 브라우저(com.oculus.browser)에서 WebXR 보안 컨텍스트(localhost)로 즉시 진입한다.
+     *  - appendAlias=true 시 URL 쿼리에 `?name=<기기별칭>&autojoin=1` 을 자동 부착한다.
+     */
+    private fun doOpenUrl(params: JSONObject): CommandResult {
+        val rawUrl = params.stringOrNull("url")
+            ?: return CommandResult.failed("url required")
+        val parsed = try {
+            URI(rawUrl.trim())
+        } catch (e: Exception) {
+            return CommandResult.failed("invalid url: ${e.message}")
+        }
+        val scheme = parsed.scheme?.lowercase() ?: ""
+        val host = parsed.host
+        if ((scheme != "http" && scheme != "https") || host.isNullOrBlank()) {
+            return CommandResult.failed("http/https url with host required: $rawUrl")
+        }
+
+        val useTunnel = params.booleanOrNull("useLocalTunnel") ?: true
+        val appendAlias = params.booleanOrNull("appendAlias") ?: true
+
+        val pathPart = parsed.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
+        var queryPart = parsed.rawQuery ?: ""
+        if (appendAlias && config.alias.isNotBlank() && !Regex("(^|&)name=").containsMatchIn(queryPart)) {
+            val encodedName = URLEncoder.encode(config.alias, "UTF-8")
+            val extra = "name=$encodedName&autojoin=1"
+            queryPart = if (queryPart.isEmpty()) extra else "$queryPart&$extra"
+        }
+        val fullPath = if (queryPart.isEmpty()) pathPart else "$pathPart?$queryPart"
+        val fragment = parsed.rawFragment?.let { "#$it" } ?: ""
+
+        val launchUrl = if (useTunnel && host != "localhost" && host != "127.0.0.1") {
+            val isTls = scheme == "https"
+            val port = if (parsed.port > 0) parsed.port else if (isTls) 443 else 80
+            if (webXrTunnel.configureUpstream(host, port, isTls)) {
+                "http://localhost:${webXrTunnel.localPort}$fullPath$fragment"
+            } else {
+                "$scheme://${parsed.rawAuthority}$fullPath$fragment"
+            }
+        } else {
+            "$scheme://${parsed.rawAuthority}$fullPath$fragment"
+        }
+
+        if (softSleeping) {
+            doWakeUp()
+        }
+
+        val browserPkg = listOf("com.oculus.browser", "com.android.chrome")
+            .firstOrNull { kiosk.isInstalled(it) }
+
+        when (params.booleanOrNull("enableKiosk")) {
+            true -> if (browserPkg != null) kiosk.setKiosk(true, browserPkg)
+            false -> kiosk.setKiosk(false, null)
+            null -> if (kiosk.isLocked && config.kioskPackage != browserPkg) kiosk.setKiosk(false, null)
+        }
+
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(launchUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(Browser.EXTRA_APPLICATION_ID, packageName)
+            if (browserPkg != null) setPackage(browserPkg)
+        }
+
+        return try {
+            startActivity(intent)
+            if (!Settings.canDrawOverlays(this)) {
+                CommandResult.failed("SYSTEM_ALERT_WINDOW missing — fallback to ADB")
+            } else {
+                CommandResult.success("opened $launchUrl (${browserPkg ?: "browser"})")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "OPEN_URL startActivity failed: $launchUrl", e)
+            CommandResult.failed("startActivity failed: ${e.message}")
+        }
     }
 
     /**
