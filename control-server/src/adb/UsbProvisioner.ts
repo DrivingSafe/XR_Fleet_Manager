@@ -104,8 +104,29 @@ async function readDeviceWifiIp(adb: string, serial: string): Promise<string | u
 }
 
 /**
+ * 인터넷 없는 오프라인(폐쇄망) 공유기에서도 Quest 가 Wi-Fi 를 끊거나 다른 망으로 이탈하지 않도록
+ * captive portal 검사 비활성화, 인터넷 없는 Wi-Fi 유지(avoid_bad_wifi=0), 슬립 시 Wi-Fi 상시 유지(wifi_sleep_policy=2) 적용.
+ */
+async function applyOfflineWifiSettings(adb: string, serial: string): Promise<void> {
+  await runAdb(
+    adb,
+    [
+      '-s',
+      serial,
+      'shell',
+      'settings put global captive_portal_mode 0; ' +
+        'settings put global captive_portal_detection_enabled 0; ' +
+        'settings put global network_avoid_bad_wifi 0; ' +
+        'settings put global wifi_sleep_policy 2; ' +
+        'settings put global wifi_watchdog_on 0',
+    ],
+    5_000,
+  ).catch(() => '');
+}
+
+/**
  * USB로 연결된 XR 기기의 Wi-Fi를 지정된 SSID/비밀번호로 즉시 연결한다.
- * 폐쇄망 공유기에서도 '인터넷 없음' 팝업으로 연결이 풀리지 않도록 captive_portal_mode 0 을 함께 적용한다.
+ * 폐쇄망 공유기에서도 '인터넷 없음' 팝업으로 연결이 풀리지 않도록 오프라인 유지 정책을 함께 적용한다.
  */
 export async function connectUsbDeviceWifi(
   wifi: WifiSyncOptions,
@@ -140,10 +161,8 @@ export async function connectUsbDeviceWifi(
   try {
     await runAdb(adb, ['-s', serial, 'shell', 'svc', 'wifi', 'enable'], 5_000).catch(() => '');
     await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'set-wifi-enabled', 'enabled'], 5_000).catch(() => '');
-    // 인터넷 없는 폐쇄망 공유기 연결 시 OS가 Wi-Fi 라우팅을 보류하지 않도록 설정
-    await runAdb(adb, ['-s', serial, 'shell', 'settings', 'put', 'global', 'captive_portal_mode', '0'], 5_000).catch(
-      () => '',
-    );
+    // 인터넷 없는 폐쇄망 공유기 연결 시 OS가 Wi-Fi 라우팅을 보류하거나 자동 이탈하지 않도록 설정
+    await applyOfflineWifiSettings(adb, serial);
 
     const buildConnectCmd = (mode: WifiSecurity) =>
       mode === 'open'
@@ -321,6 +340,7 @@ export async function provisionUsbQuest(
     await runAdb(adb, ['-s', serial, 'shell', 'appops', 'set', AGENT_PKG, 'PROJECT_MEDIA', 'allow']);
     await runAdb(adb, ['-s', serial, 'shell', 'appops', 'set', AGENT_PKG, 'WRITE_SETTINGS', 'allow']);
     await runAdb(adb, ['-s', serial, 'shell', 'dumpsys', 'deviceidle', 'whitelist', `+${AGENT_PKG}`]);
+    await applyOfflineWifiSettings(adb, serial);
     await runAdb(
       adb,
       [

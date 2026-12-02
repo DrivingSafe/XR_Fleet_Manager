@@ -15,6 +15,8 @@ import android.graphics.PixelFormat
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -187,7 +189,7 @@ class AgentForegroundService :
 
     private val reconnectRunnable = Runnable {
         reconnectScheduled = false
-        if (reconnectAttempt >= 3) {
+        if (reconnectAttempt >= 1) {
             discoverServerUrl()?.let { found ->
                 if (found != config.serverUrl) {
                     Log.i(TAG, "Auto-discovered new control server: ${config.serverUrl} → $found")
@@ -331,15 +333,33 @@ class AgentForegroundService :
     private fun registerNetworkCallback() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                Log.i(TAG, "Network available: $network")
-                worker.post { if (!wsConnected) reconnectNow() }
+                Log.i(TAG, "Wi-Fi network available: $network")
+                worker.post {
+                    if (!wsConnected) {
+                        discoverServerUrl()?.let { found ->
+                            if (found != config.serverUrl) {
+                                Log.i(TAG, "Auto-discovered control server on network change: ${config.serverUrl} → $found")
+                                config.serverUrl = found
+                            }
+                        }
+                        reconnectNow()
+                    }
+                }
             }
 
             override fun onLost(network: Network) {
-                Log.w(TAG, "Network lost: $network")
+                Log.w(TAG, "Wi-Fi network lost: $network")
             }
         }
-        connectivity.registerDefaultNetworkCallback(cb)
+        // 인터넷 없는 오프라인(폐쇄망) 공유기에서도 onAvailable 이 누락되지 않도록 NET_CAPABILITY_VALIDATED 없이 Wi-Fi 만 감시
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        runCatching {
+            connectivity.registerNetworkCallback(req, cb)
+        }.onFailure {
+            connectivity.registerDefaultNetworkCallback(cb)
+        }
         networkCallback = cb
     }
 
@@ -449,22 +469,31 @@ class AgentForegroundService :
         return try {
             DatagramSocket().use { sock ->
                 sock.broadcast = true
-                sock.soTimeout = 600
+                sock.soTimeout = 900
                 val reqBytes = DISCOVERY_REQ.toByteArray(Charsets.UTF_8)
-                for (host in targets) {
-                    runCatching {
-                        val addr = InetAddress.getByName(host)
-                        sock.send(DatagramPacket(reqBytes, reqBytes.size, addr, DISCOVERY_PORT))
+                for (attempt in 0..1) {
+                    for (host in targets) {
+                        runCatching {
+                            val addr = InetAddress.getByName(host)
+                            sock.send(DatagramPacket(reqBytes, reqBytes.size, addr, DISCOVERY_PORT))
+                        }
+                    }
+                    try {
+                        val buf = ByteArray(256)
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        val reply = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                        if (!reply.startsWith(DISCOVERY_RES_PREFIX)) continue
+                        val candidate = reply.removePrefix(DISCOVERY_RES_PREFIX).trim()
+                        val uri = URI(candidate)
+                        if ((uri.scheme == "ws" || uri.scheme == "wss") && !uri.host.isNullOrBlank()) {
+                            return candidate
+                        }
+                    } catch (_: Exception) {
+                        if (attempt == 0) Thread.sleep(120)
                     }
                 }
-                val buf = ByteArray(256)
-                val pkt = DatagramPacket(buf, buf.size)
-                sock.receive(pkt)
-                val reply = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
-                if (!reply.startsWith(DISCOVERY_RES_PREFIX)) return null
-                val candidate = reply.removePrefix(DISCOVERY_RES_PREFIX).trim()
-                val uri = URI(candidate)
-                if ((uri.scheme == "ws" || uri.scheme == "wss") && !uri.host.isNullOrBlank()) candidate else null
+                null
             }
         } catch (_: Exception) {
             null
@@ -566,13 +595,25 @@ class AgentForegroundService :
         )
     }
 
+    @Suppress("DEPRECATION")
     private fun currentIpv4(): String {
-        val network = connectivity.activeNetwork ?: return "0.0.0.0"
-        val props = connectivity.getLinkProperties(network) ?: return "0.0.0.0"
-        return props.linkAddresses
-            .map { it.address }
-            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-            ?.hostAddress ?: "0.0.0.0"
+        val active = connectivity.activeNetwork
+        if (active != null) {
+            connectivity.getLinkProperties(active)?.linkAddresses
+                ?.map { it.address }
+                ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                ?.hostAddress?.let { return it }
+        }
+        // 인터넷 없는 오프라인 공유기에서는 activeNetwork 가 null 일 수 있으므로 TRANSPORT_WIFI 네트워크를 직접 조회
+        for (net in connectivity.allNetworks) {
+            val caps = connectivity.getNetworkCapabilities(net) ?: continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+            connectivity.getLinkProperties(net)?.linkAddresses
+                ?.map { it.address }
+                ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                ?.hostAddress?.let { return it }
+        }
+        return "0.0.0.0"
     }
 
     @Suppress("DEPRECATION")
