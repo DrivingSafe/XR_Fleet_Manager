@@ -307,6 +307,11 @@ foreach ($wx in $WebXrApps) {
     if ($wx.HttpsPort -gt 0 -and $portsToCheck -notcontains $wx.HttpsPort) { $portsToCheck += $wx.HttpsPort }
     if ($wx.HttpPort -gt 0 -and $portsToCheck -notcontains $wx.HttpPort) { $portsToCheck += $wx.HttpPort }
 }
+# 이전 실행의 워치독(powershell) 이 남아 있으면 먼저 종료해야 node 를 죽여도 자동 재시작되어 포트가 충돌하지 않는다
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match 'control-server\.crash\.log' -and $_.ProcessId -ne $PID } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 foreach ($checkPort in $portsToCheck) {
     $conn = Get-NetTCPConnection -LocalPort $checkPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($conn) {
@@ -406,14 +411,17 @@ if ($Dev) {
     }
 } else {
     # 프로덕션 모드: control-server 단일 프로세스가 API(:3000) + WS(:8080) + 대시보드(:5173)를 통합 서빙
+    # 워치독: 어떤 이유로든 node 가 종료되면 종료 코드를 logs\control-server.crash.log 에 남기고 3초 뒤 자동 재시작
+    New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+    $crashLog = Join-Path $LogsDir "control-server.crash.log"
+    $serverRun = "while (`$true) { & '$nodeExe' dist/index.js; `$code = `$LASTEXITCODE; Add-Content -Path '$crashLog' -Value ((Get-Date).ToString('s') + ' control-server exited code=' + `$code + ' (auto-restart in 3s)'); Write-Host ('[watchdog] control-server exited (code ' + `$code + '), restarting in 3s...') -ForegroundColor Yellow; Start-Sleep -Seconds 3 }"
     if ($Background) {
-        New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
         $serverOut = Join-Path $LogsDir "control-server.log"
         $serverErr = Join-Path $LogsDir "control-server.err.log"
-        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; & '$nodeExe' dist/index.js"
+        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; $serverRun"
         Write-Host "[5/5] 통합 서버 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
     } else {
-        Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; & '$nodeExe' dist/index.js"
+        Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; $serverRun"
         $null = Wait-DashboardReady 30
         Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
         Start-Process "http://localhost:5173/"
