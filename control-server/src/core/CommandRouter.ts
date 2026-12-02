@@ -199,6 +199,7 @@ export class CommandRouter {
         if (!u.searchParams.has('name')) {
           u.searchParams.set('name', dev.alias);
           u.searchParams.set('autojoin', '1');
+          u.searchParams.set('autovr', '1');
         }
         return { ...params, url: u.toString() };
       } catch {

@@ -136,7 +136,11 @@ export class DeviceRegistry extends EventEmitter {
 
     // entry.socket 을 먼저 교체했으므로, 이전 소켓의 close 이벤트가 와도 detachSocket 은 무시된다
     if (prev?.socket && prev.socket !== socket) {
-      prev.socket.close(1008, 'replaced by newer connection');
+      try {
+        prev.socket.close(1008, 'replaced by newer connection');
+      } catch {
+        /* ignore */
+      }
     }
 
     this.emit('update', entry.snapshot, shouldBroadcast);

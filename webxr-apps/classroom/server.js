@@ -15,6 +15,13 @@ const __dirname = path.dirname(__filename);
 const HTTPS_PORT = Number(process.env.HTTPS_PORT || 8443);
 const HTTP_PORT = Number(process.env.HTTP_PORT || 8081);
 
+process.on('uncaughtException', (err) => {
+  console.error('[webxr-server] uncaughtException (kept alive):', err?.stack || err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[webxr-server] unhandledRejection (kept alive):', reason);
+});
+
 function getLocalIPv4Addresses() {
   const nets = os.networkInterfaces();
   const ips = [];
@@ -201,7 +208,11 @@ function broadcast(payload, excludeId = null) {
   for (const [id, entry] of clients.entries()) {
     if (id === excludeId) continue;
     if (entry.ws.readyState === 1) {
-      entry.ws.send(raw);
+      try {
+        entry.ws.send(raw);
+      } catch {
+        /* ignore closing socket */
+      }
     }
   }
 }
@@ -209,7 +220,11 @@ function broadcast(payload, excludeId = null) {
 function sendTo(targetId, payload) {
   const entry = clients.get(targetId);
   if (entry && entry.ws.readyState === 1) {
-    entry.ws.send(JSON.stringify(payload));
+    try {
+      entry.ws.send(JSON.stringify(payload));
+    } catch {
+      /* ignore closing socket */
+    }
   }
 }
 
@@ -292,8 +307,39 @@ app.get('/api/network', (_req, res) => {
 // --- WebSocket Signaling & Sync ---
 function attachWebSocketServer(server) {
   const wss = new WebSocketServer({ server, path: '/ws' });
+  const alive = new WeakMap();
+
+  wss.on('error', (err) => {
+    console.error('[webxr-wss] error:', err?.message || err);
+  });
+
+  const pingInterval = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (alive.get(ws) === false) {
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+        continue;
+      }
+      alive.set(ws, false);
+      try {
+        ws.ping();
+      } catch {
+        /* ignore */
+      }
+    }
+  }, 15_000);
+  pingInterval.unref();
 
   wss.on('connection', (ws) => {
+    alive.set(ws, true);
+    ws.on('pong', () => alive.set(ws, true));
+    ws.on('error', () => {
+      // HMD 슬립/Wi-Fi 재연결로 인한 ECONNRESET 시 프로세스 종료 방지
+    });
+
     const id = crypto.randomUUID().slice(0, 8);
     traineeCounter += 1;
     const slotIndex = traineeCounter - 1;
@@ -638,6 +684,16 @@ const httpsServer = https.createServer(
   app
 );
 const httpServer = http.createServer(app);
+
+httpsServer.on('error', (err) => {
+  console.error('[webxr-https] server error:', err?.message || err);
+});
+httpsServer.on('tlsClientError', () => {
+  // 자체서명 인증서 초기 탐색 시 흔히 발생하는 TLS 핸드셰이크 중단 무시
+});
+httpServer.on('error', (err) => {
+  console.error('[webxr-http] server error:', err?.message || err);
+});
 
 attachWebSocketServer(httpsServer);
 attachWebSocketServer(httpServer);

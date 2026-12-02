@@ -428,6 +428,10 @@ export class AdbMirrorManager {
       const finish = () => {
         if (done) return;
         done = true;
+        const p1 = state.procs.indexOf(adbProc);
+        if (p1 !== -1) state.procs.splice(p1, 1);
+        const p2 = state.procs.indexOf(ffProc);
+        if (p2 !== -1) state.procs.splice(p2, 1);
         try {
           adbProc.kill();
         } catch {
@@ -459,8 +463,18 @@ export class AdbMirrorManager {
       }
       const connect = spawn(adbBin, ['connect', target], { stdio: 'ignore' });
       state.procs.push(connect);
-      connect.on('close', () => startPipeline(resolve));
-      connect.on('error', () => resolve(0));
+      const removeConnect = () => {
+        const idx = state.procs.indexOf(connect);
+        if (idx !== -1) state.procs.splice(idx, 1);
+      };
+      connect.on('close', () => {
+        removeConnect();
+        startPipeline(resolve);
+      });
+      connect.on('error', () => {
+        removeConnect();
+        resolve(0);
+      });
     });
   }
 }

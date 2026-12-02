@@ -477,7 +477,7 @@ function ensureQuickVrOverlay() {
   title.textContent = `${presetName || '교육생'} 준비 완료`;
   const desc = document.createElement('div');
   desc.style.cssText = 'font-size:15px;color:#cbd5e1;line-height:1.5;';
-  desc.textContent = '컨트롤러로 아래 버튼을 한 번 누르면 바로 VR 실습 공간으로 입장합니다.';
+  desc.textContent = '키 입력 또는 화면/컨트롤러를 한 번 누르면 바로 VR 실습 공간으로 입장합니다.';
   const bigBtn = document.createElement('button');
   bigBtn.type = 'button';
   bigBtn.style.cssText =
@@ -521,12 +521,12 @@ async function detectWebXR() {
 }
 detectWebXR();
 
-btnEnterVr.addEventListener('click', async () => {
-  voice.unlockRemoteAudioPlayback();
-  if (currentXrSession) {
-    await currentXrSession.end();
-    return;
-  }
+let xrEntering = false;
+let xrStartedAt = 0;
+
+async function enterVrSession() {
+  if (currentXrSession || xrEntering) return;
+  xrEntering = true;
 
   const preferAr = roomState?.environment?.preset === 'passthrough' && arSupported;
   const mode = preferAr ? 'immersive-ar' : vrSupported ? 'immersive-vr' : 'immersive-ar';
@@ -536,6 +536,7 @@ btnEnterVr.addEventListener('click', async () => {
       optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
     });
     currentXrSession = session;
+    xrStartedAt = performance.now();
     if (quickVrOverlay) quickVrOverlay.style.display = 'none';
     await renderer.xr.setSession(session);
     btnEnterVr.textContent = 'VR 모드 종료';
@@ -544,6 +545,7 @@ btnEnterVr.addEventListener('click', async () => {
 
     session.addEventListener('end', () => {
       currentXrSession = null;
+      xrEntering = false;
       if (quickVrOverlay) quickVrOverlay.style.display = 'grid';
       btnEnterVr.textContent = '메타 퀘스트 VR 시작';
       vrDeckGroup.visible = false;
@@ -552,8 +554,43 @@ btnEnterVr.addEventListener('click', async () => {
     });
   } catch (err) {
     showToast(`VR 세션을 시작할 수 없습니다: ${err.message || err.name}`);
+  } finally {
+    if (!currentXrSession) xrEntering = false;
+    else xrEntering = false;
   }
+}
+
+btnEnterVr.addEventListener('click', async () => {
+  voice.unlockRemoteAudioPlayback();
+  if (currentXrSession) {
+    // 자동 진입 직후 중복 입력(키/트리거)으로 VR 이 바로 꺼지는 것 방지
+    if (performance.now() - xrStartedAt < 4000) return;
+    try {
+      await currentXrSession.end();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  await enterVrSession();
 });
+
+// 관제 대시보드 일괄 실행(autojoin=1) 시: 첫 사용자 입력(키/터치/컨트롤러 클릭) 즉시 VR 몰입 진입
+if (autoJoinRequested) {
+  const autoVrTrigger = () => {
+    if (currentXrSession || xrEntering || btnEnterVr.disabled) return;
+    btnEnterVr.click();
+  };
+  const events = ['keydown', 'pointerdown', 'touchstart', 'mousedown', 'click'];
+  const onFirstInput = () => {
+    if (!(vrSupported || arSupported)) return;
+    autoVrTrigger();
+    if (currentXrSession || xrEntering) {
+      for (const ev of events) window.removeEventListener(ev, onFirstInput, true);
+    }
+  };
+  for (const ev of events) window.addEventListener(ev, onFirstInput, true);
+}
 
 // --- Procedural Offline Meta Quest Controllers & In-VR Quick Action Deck ---
 const controllers = [];

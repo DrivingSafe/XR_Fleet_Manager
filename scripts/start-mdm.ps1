@@ -410,10 +410,10 @@ if ($Dev) {
         New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
         $serverOut = Join-Path $LogsDir "control-server.log"
         $serverErr = Join-Path $LogsDir "control-server.err.log"
-        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; node dist/index.js"
+        Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; & '$nodeExe' dist/index.js"
         Write-Host "[5/5] 통합 서버 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
     } else {
-        Start-Process powershell -ArgumentList "-NoProfile", "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; node dist/index.js"
+        Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; & '$nodeExe' dist/index.js"
         $null = Wait-DashboardReady 30
         Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
         Start-Process "http://localhost:5173/"

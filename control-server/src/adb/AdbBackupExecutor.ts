@@ -180,13 +180,17 @@ export class AdbBackupExecutor implements AdbExecutor {
         this.connectedIps.add(ip);
         stream = await this.client.getDevice(deviceId).shell(shellCommand);
       }
+      stream.on?.('error', () => undefined);
       commandSent = true;
       if (expectDisconnect) {
         // reboot 등: 응답이 오거나, 끊기거나, 잠시 후 무응답이면 명령은 전달된 것으로 본다
         const settled = new Promise<string>((resolve) => {
           settleTimer = setTimeout(() => resolve(''), DISCONNECT_SETTLE_MS);
         });
-        const read = Adb.util.readAll(stream).then((b: Buffer) => b.toString('utf8').trim());
+        const read = Adb.util
+          .readAll(stream)
+          .then((b: Buffer) => b.toString('utf8').trim())
+          .catch(() => '');
         return await Promise.race([read, settled]);
       }
       const out = await Adb.util.readAll(stream);
@@ -227,6 +231,7 @@ export class AdbBackupExecutor implements AdbExecutor {
         this.mirrorConnected.add(ip);
       }
       const stream = await this.client.getDevice(deviceId).screencap();
+      stream.on?.('error', () => undefined);
       return await Adb.util.readAll(stream);
     })();
     try {

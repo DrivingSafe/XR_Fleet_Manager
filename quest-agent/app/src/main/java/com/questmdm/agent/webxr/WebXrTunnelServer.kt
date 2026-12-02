@@ -126,6 +126,7 @@ class WebXrTunnelServer(val localPort: Int = DEFAULT_LOCAL_PORT) {
         var remote: Socket? = null
         try {
             client.tcpNoDelay = true
+            client.keepAlive = true
             remote = openUpstreamSocket(target)
 
             val rSock = remote
@@ -138,7 +139,8 @@ class WebXrTunnelServer(val localPort: Int = DEFAULT_LOCAL_PORT) {
             pump(client.inputStream, rSock.outputStream)
             runCatching { rSock.close() }
             runCatching { client.close() }
-            runCatching { downFuture.get() }
+            runCatching { downFuture.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+                .onFailure { downFuture.cancel(true) }
         } catch (e: Exception) {
             Log.d(TAG, "Tunnel connection closed (${target.host}:${target.port}): ${e.message}")
         } finally {
@@ -150,13 +152,21 @@ class WebXrTunnelServer(val localPort: Int = DEFAULT_LOCAL_PORT) {
     private fun openUpstreamSocket(target: Upstream): Socket {
         val raw = Socket()
         raw.tcpNoDelay = true
+        raw.keepAlive = true
         raw.connect(InetSocketAddress(target.host, target.port), CONNECT_TIMEOUT_MS)
         if (!target.tls) return raw
 
-        val ssl = trustAllSslFactory.createSocket(raw, target.host, target.port, true) as SSLSocket
-        ssl.tcpNoDelay = true
-        ssl.startHandshake()
-        return ssl
+        return try {
+            raw.soTimeout = CONNECT_TIMEOUT_MS
+            val ssl = trustAllSslFactory.createSocket(raw, target.host, target.port, true) as SSLSocket
+            ssl.tcpNoDelay = true
+            ssl.startHandshake()
+            ssl.soTimeout = 0
+            ssl
+        } catch (e: Exception) {
+            runCatching { raw.close() }
+            throw e
+        }
     }
 
     private fun pump(input: InputStream, output: OutputStream) {

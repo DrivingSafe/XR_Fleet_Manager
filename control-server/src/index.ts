@@ -25,6 +25,13 @@ const ADB_SERVER_PORT = Number(process.env.ADB_SERVER_PORT ?? 5037);
 
 const log = (msg: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${msg}`);
 
+process.on('uncaughtException', (err) => {
+  log(`[fatal-guard] uncaughtException (kept alive): ${err?.stack ?? err}`);
+});
+process.on('unhandledRejection', (reason) => {
+  log(`[fatal-guard] unhandledRejection (kept alive): ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`);
+});
+
 const profiles = new DeviceProfileRegistry(path.resolve(__dirname, '../data/device-profiles.json'), log);
 const registry = new DeviceRegistry(undefined, path.resolve(__dirname, '../data/devices.json'), profiles);
 const adb = new AdbBackupExecutor({
@@ -94,14 +101,24 @@ const FRAME_BACKPRESSURE_BYTES = 256 * 1024;
 function pushToDashboards(msg: DashboardMessage): void {
   const text = JSON.stringify(msg);
   for (const ws of dashboards) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(text);
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(text);
+      } catch {
+        /* ignore closing socket */
+      }
+    }
   }
 }
 
 function pushBinaryFrameToDashboards(packet: Buffer): void {
   for (const ws of dashboards) {
     if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < FRAME_BACKPRESSURE_BYTES) {
-      ws.send(packet, { binary: true });
+      try {
+        ws.send(packet, { binary: true });
+      } catch {
+        /* ignore closing socket */
+      }
     }
   }
 }
@@ -212,19 +229,37 @@ wss.on('connection', (ws, req) => {
 setInterval(() => {
   for (const ws of wss.clients) {
     if (alive.get(ws) === false) {
-      ws.terminate();
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
       continue;
     }
     alive.set(ws, false);
-    ws.ping();
+    try {
+      ws.ping();
+    } catch {
+      /* ignore */
+    }
   }
 }, 10_000).unref();
+
+wss.on('error', (err) => {
+  log(`[ws] server error: ${err.message}`);
+});
 
 // ═══════════════════════════════════════════ HTTP API :3000
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '32kb' }));
+
+const asyncRoute =
+  (fn: (req: express.Request, res: express.Response, next: express.NextFunction) => Promise<void>): express.RequestHandler =>
+  (req, res, next) => {
+    void fn(req, res, next).catch(next);
+  };
 
 function readLatestAgentVersion(): string {
   try {
@@ -329,62 +364,80 @@ function parseWifiOptions(raw: unknown): WifiSyncOptions | undefined {
   return { ssid, password, security };
 }
 
-app.get('/api/wifi/host', async (_req, res) => {
-  res.json(await detectHostWifi());
-});
+app.get(
+  '/api/wifi/host',
+  asyncRoute(async (_req, res) => {
+    res.json(await detectHostWifi());
+  }),
+);
 
-app.post('/api/wifi/sync', async (req, res) => {
-  const wifi = parseWifiOptions(req.body?.wifi ?? req.body);
-  if (!wifi) {
-    res.status(400).json({ ok: false, message: 'Wi-Fi 이름(SSID)이 필요합니다.' });
-    return;
-  }
-  const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
-  log(`[api] sync USB Quest Wi-Fi → '${wifi.ssid}' (serial=${serial ?? 'auto'})`);
-  const result = await connectUsbDeviceWifi(wifi, serial);
-  res.status(result.ok ? 200 : 400).json(result);
-});
+app.post(
+  '/api/wifi/sync',
+  asyncRoute(async (req, res) => {
+    const wifi = parseWifiOptions(req.body?.wifi ?? req.body);
+    if (!wifi) {
+      res.status(400).json({ ok: false, message: 'Wi-Fi 이름(SSID)이 필요합니다.' });
+      return;
+    }
+    const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
+    log(`[api] sync USB Quest Wi-Fi → '${wifi.ssid}' (serial=${serial ?? 'auto'})`);
+    const result = await connectUsbDeviceWifi(wifi, serial);
+    res.status(result.ok ? 200 : 400).json(result);
+  }),
+);
 
 /**
  * POST /api/provision  { alias?: string, serial?: string, wifi?: { ssid, password?, security? } }
  * USB로 연결된 Quest 1대에 (선택) Wi-Fi 동기화 · Agent 설치 · 권한 부여 · 서버 주소/별칭 등록을 수행한다.
  */
-app.post('/api/provision', async (req, res) => {
-  const alias = typeof req.body?.alias === 'string' ? req.body.alias : undefined;
-  const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
-  const wifi = parseWifiOptions(req.body?.wifi);
-  log(
-    `[api] provision USB Quest (serial=${serial ?? 'auto'}, alias=${alias ?? 'auto'}, wifi=${wifi?.ssid ?? 'keep'})`,
-  );
-  const result = await provisionUsbQuest(
-    WS_PORT,
-    alias,
-    (s) => registry.get(s)?.agentConnected === true,
-    profiles,
-    serial,
-    wifi,
-  );
-  res.status(result.ok ? 200 : 400).json(result);
-});
+app.post(
+  '/api/provision',
+  asyncRoute(async (req, res) => {
+    const alias = typeof req.body?.alias === 'string' ? req.body.alias : undefined;
+    const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
+    const wifi = parseWifiOptions(req.body?.wifi);
+    log(
+      `[api] provision USB Quest (serial=${serial ?? 'auto'}, alias=${alias ?? 'auto'}, wifi=${wifi?.ssid ?? 'keep'})`,
+    );
+    const result = await provisionUsbQuest(
+      WS_PORT,
+      alias,
+      (s) => registry.get(s)?.agentConnected === true,
+      profiles,
+      serial,
+      wifi,
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  }),
+);
 
-app.get('/api/adb/status', async (req, res) => {
-  res.json(await wirelessAdb.getStatus(req.query.force === '1'));
-});
+app.get(
+  '/api/adb/status',
+  asyncRoute(async (req, res) => {
+    res.json(await wirelessAdb.getStatus(req.query.force === '1'));
+  }),
+);
 
-app.post('/api/adb/connect', async (req, res) => {
-  const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
-  const result = await wirelessAdb.connectUsbWireless(serial);
-  res.status(result.ok ? 200 : 400).json(result);
-});
+app.post(
+  '/api/adb/connect',
+  asyncRoute(async (req, res) => {
+    const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
+    const result = await wirelessAdb.connectUsbWireless(serial);
+    res.status(result.ok ? 200 : 400).json(result);
+  }),
+);
 
-app.post('/api/adb/disconnect', async (req, res) => {
-  const target = typeof req.body?.target === 'string' ? req.body.target : '';
-  if (!target) {
-    res.status(400).json({ ok: false, message: 'target required' });
-    return;
-  }
-  res.json(await wirelessAdb.disconnectWireless(target));
-});
+app.post(
+  '/api/adb/disconnect',
+  asyncRoute(async (req, res) => {
+    const target = typeof req.body?.target === 'string' ? req.body.target : '';
+    if (!target) {
+      res.status(400).json({ ok: false, message: 'target required' });
+      return;
+    }
+    res.json(await wirelessAdb.disconnectWireless(target));
+  }),
+);
 
 app.post('/api/adb/preview/start', (req, res) => {
   const target = typeof req.body?.target === 'string' ? req.body.target : '';
@@ -410,58 +463,73 @@ app.post('/api/adb/preview/stop', (req, res) => {
  * POST /api/commands  { target, action, params? }
  * 모든 대상 기기의 처리(Agent → 필요 시 ADB 폴백)가 끝나면 기기별 결과 배열을 반환한다.
  */
-app.post('/api/commands', async (req, res) => {
-  if (!isCommandRequest(req.body)) {
-    res.status(400).json({ error: 'invalid command request' });
-    return;
-  }
-  const body = req.body;
-  const targets = registry.resolveTargets(body.target);
-  if (targets.length === 0) {
-    res.status(404).json({ error: 'no matching devices', results: [] });
-    return;
-  }
-  log(`[api] ${body.action} → ${targets.length} device(s) ${JSON.stringify(body.params ?? {})}`);
-  if (body.action === 'SET_MIRROR' && body.params?.enabled === false) {
-    adbMirror.syncDevices(targets, false);
-  }
-  if (body.action === 'SET_GUARDIAN' && body.target === 'ALL') {
-    autoDisableGuardian = body.params?.enabled === false;
-  }
-  const results = await router.dispatch(body);
-  // Quest 3 의 하드웨어 근접 센서도 무선 ADB 가 열려 있을 때 보조로 동기화 (실패해도 명령 결과에는 영향 없음)
-  if (body.action === 'WAKE_UP' || body.action === 'SET_KEEP_AWAKE') {
-    const shell =
-      body.action === 'SET_KEEP_AWAKE' && body.params?.enabled === false
-        ? 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000'
-        : 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000';
-    for (const d of targets) {
-      if (d.deviceType === 'QUEST' && d.ip && d.ip !== '0.0.0.0') {
-        void adb.run({ serial: d.serial, ip: d.ip }, shell).catch(() => {});
+app.post(
+  '/api/commands',
+  asyncRoute(async (req, res) => {
+    if (!isCommandRequest(req.body)) {
+      res.status(400).json({ error: 'invalid command request' });
+      return;
+    }
+    const body = req.body;
+    const targets = registry.resolveTargets(body.target);
+    if (targets.length === 0) {
+      res.status(404).json({ error: 'no matching devices', results: [] });
+      return;
+    }
+    log(`[api] ${body.action} → ${targets.length} device(s) ${JSON.stringify(body.params ?? {})}`);
+    if (body.action === 'SET_MIRROR' && body.params?.enabled === false) {
+      adbMirror.syncDevices(targets, false);
+    }
+    if (body.action === 'SET_GUARDIAN' && body.target === 'ALL') {
+      autoDisableGuardian = body.params?.enabled === false;
+    }
+    const results = await router.dispatch(body);
+    // Quest 3 의 하드웨어 근접 센서도 무선 ADB 가 열려 있을 때 보조로 동기화 (실패해도 명령 결과에는 영향 없음)
+    if (body.action === 'WAKE_UP' || body.action === 'SET_KEEP_AWAKE') {
+      const shell =
+        body.action === 'SET_KEEP_AWAKE' && body.params?.enabled === false
+          ? 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000'
+          : 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000';
+      for (const d of targets) {
+        if (d.deviceType === 'QUEST' && d.ip && d.ip !== '0.0.0.0') {
+          void adb.run({ serial: d.serial, ip: d.ip }, shell).catch(() => {});
+        }
       }
     }
-  }
-  if (body.action === 'SET_MIRROR' && body.params?.enabled === true) {
-    const succeeded = new Set(results.filter((r) => r.route === 'AGENT' && r.success).map((r) => r.serial));
-    for (const s of succeeded) adbMirror.stop(s);
-    const fallback = targets.filter(
-      (d) => !succeeded.has(d.serial) && profiles.get(d.deviceType).capabilities.mirror,
-    );
-    if (fallback.length > 0) {
-      adbMirror.syncDevices(fallback, true, {
-        fps: body.params?.fps,
-        width: body.params?.width,
-        height: body.params?.height,
-        quality: body.params?.quality,
-        stereo: body.params?.stereo,
-      });
+    // WebXR 일괄 실행 시: 무선 ADB 가 연결된 기기는 근접센서 깨우기 + KEYCODE_SPACE(62) 자동 입력으로
+    // 브라우저 User Activation 을 만족시켜 컨트롤러 조작 없이도 곧바로 360° VR 몰입 모드로 진입시킨다.
+    if (body.action === 'OPEN_URL') {
+      const agentRouted = new Set(results.filter((r) => r.route === 'AGENT' && r.success).map((r) => r.serial));
+      const autoVrShell =
+        'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; input keyevent KEYCODE_WAKEUP; (sleep 2.2; input keyevent 62; sleep 2.0; input keyevent 62) >/dev/null 2>&1 &';
+      for (const d of targets) {
+        if (agentRouted.has(d.serial) && d.deviceType === 'QUEST' && d.ip && d.ip !== '0.0.0.0') {
+          void adb.run({ serial: d.serial, ip: d.ip }, autoVrShell).catch(() => {});
+        }
+      }
     }
-  }
-  pushToDashboards({ type: 'COMMAND_RESULT', action: body.action, results });
-  const failed = results.filter((r) => !r.success).length;
-  log(`[api] ${body.action} done: ${results.length - failed} ok, ${failed} failed`);
-  res.json({ results });
-});
+    if (body.action === 'SET_MIRROR' && body.params?.enabled === true) {
+      const succeeded = new Set(results.filter((r) => r.route === 'AGENT' && r.success).map((r) => r.serial));
+      for (const s of succeeded) adbMirror.stop(s);
+      const fallback = targets.filter(
+        (d) => !succeeded.has(d.serial) && profiles.get(d.deviceType).capabilities.mirror,
+      );
+      if (fallback.length > 0) {
+        adbMirror.syncDevices(fallback, true, {
+          fps: body.params?.fps,
+          width: body.params?.width,
+          height: body.params?.height,
+          quality: body.params?.quality,
+          stereo: body.params?.stereo,
+        });
+      }
+    }
+    pushToDashboards({ type: 'COMMAND_RESULT', action: body.action, results });
+    const failed = results.filter((r) => !r.success).length;
+    log(`[api] ${body.action} done: ${results.length - failed} ok, ${failed} failed`);
+    res.json({ results });
+  }),
+);
 
 // 프로덕션 대시보드 정적 번들 통합 서빙 (별도 vite 프로세스 없이 단일 서버로 구동 가능)
 const dashboardDist = path.resolve(__dirname, '../../admin-dashboard/dist');
@@ -470,7 +538,18 @@ if (hasDashboardDist) {
   app.use(express.static(dashboardDist));
 }
 
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  log(`[api-error] ${msg}`);
+  if (!res.headersSent) {
+    res.status(500).json({ ok: false, error: msg, message: msg });
+  }
+});
+
 const server = http.createServer(app);
+server.on('error', (err: NodeJS.ErrnoException) => {
+  log(`[http] :${HTTP_PORT} server error: ${err.message}`);
+});
 server.listen(HTTP_PORT, () => log(`HTTP API  :${HTTP_PORT}${hasDashboardDist ? ' (+ static dashboard)' : ''}`));
 
 let webServer: http.Server | null = null;

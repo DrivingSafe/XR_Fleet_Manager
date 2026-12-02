@@ -256,10 +256,10 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
       const rawUrl = params.url?.trim();
       if (!rawUrl || !/^https?:\/\/[^\s'"]+$/i.test(rawUrl)) return null;
       const safe = rawUrl.replace(/'/g, `'\\''`);
-      const autoBypass = /^https:/i.test(rawUrl)
-        ? '; (sleep 2.5; input text thisisunsafe) >/dev/null 2>&1 &'
-        : '';
-      return `am start -a android.intent.action.VIEW -d '${safe}' --es com.android.browser.application_id com.questmdm.agent com.oculus.browser${autoBypass}`;
+      const postLaunch = /^https:/i.test(rawUrl)
+        ? '; (sleep 2.2; input text thisisunsafe; sleep 2.0; input keyevent 62; sleep 1.8; input keyevent 62) >/dev/null 2>&1 &'
+        : '; (sleep 2.2; input keyevent 62; sleep 2.0; input keyevent 62) >/dev/null 2>&1 &';
+      return `am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; input keyevent KEYCODE_WAKEUP; am start -a android.intent.action.VIEW -d '${safe}' --es com.android.browser.application_id com.questmdm.agent com.oculus.browser${postLaunch}`;
     }
     case 'STOP_APP':
       return pkg ? `am force-stop ${pkg}` : null;
