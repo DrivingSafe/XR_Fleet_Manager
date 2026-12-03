@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CommandRequest, DeviceSnapshot } from '@protocol';
+import ApkDeployModal from './components/ApkDeployModal';
 import BulkControlBar, { type WebXrAppInfo } from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
 import DeviceTile from './components/DeviceTile';
@@ -139,6 +140,7 @@ export default function App() {
   const autoResumedMirror = useRef(false);
   const [inspectSerial, setInspectSerial] = useState<string | null>(null);
   const [showAddGuide, setShowAddGuide] = useState(false);
+  const [showApkDeploy, setShowApkDeploy] = useState(false);
   const [newAlias, setNewAlias] = useState('');
   const [provisionSerial, setProvisionSerial] = useState('');
   const [provisioning, setProvisioning] = useState(false);
@@ -608,6 +610,20 @@ export default function App() {
     void loadHostWifi();
   };
 
+  const openApkDeployModal = () => {
+    setShowFocusControls(false);
+    setShowApkDeploy(true);
+    void refreshAdb(true);
+  };
+
+  const outdatedAgentCount = useMemo(
+    () =>
+      latestAgentVersion
+        ? devices.filter((d) => d.agentConnected && d.agentVersion !== latestAgentVersion).length
+        : 0,
+    [devices, latestAgentVersion],
+  );
+
   const runSyncWifiOnly = async () => {
     const wifi = buildWifiPayload();
     if (!wifi) return;
@@ -974,6 +990,7 @@ export default function App() {
                     onToggleGridMirror={toggleGridMirror}
                     onFetchApps={handleFetchApps}
                     onSend={send}
+                    onOpenApkDeploy={openApkDeployModal}
                   />
                 </div>
               </>
@@ -1010,6 +1027,18 @@ export default function App() {
                   className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 transition hover:bg-slate-700"
                 >
                   + USB 등록{usbDevices.length > 0 ? ` (${usbDevices.length})` : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={openApkDeployModal}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium ring-1 transition ${
+                    outdatedAgentCount > 0
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-emerald-400/50 hover:bg-emerald-500/30'
+                      : 'bg-slate-800 text-emerald-300 ring-slate-700 hover:bg-slate-700'
+                  }`}
+                  title="USB 연결 및 무선 ADB 기기 전체에 APK를 병렬 설치하거나 Agent를 무선 업데이트합니다"
+                >
+                  📦 APK 배포{outdatedAgentCount > 0 ? ` · Agent(${outdatedAgentCount})` : ''}
                 </button>
                 <div className="flex rounded-md bg-slate-950/70 p-0.5 ring-1 ring-slate-800">
                   {(['navy', 'light', 'dark'] as const).map((t) => (
@@ -1116,6 +1145,7 @@ export default function App() {
                 onToggleGridMirror={toggleGridMirror}
                 onFetchApps={handleFetchApps}
                 onSend={send}
+                onOpenApkDeploy={openApkDeployModal}
               />
             )}
 
@@ -1351,6 +1381,22 @@ export default function App() {
           busy={busy}
           onSend={(req) => void sendCommand({ ...req, target: inspectedDevice.serial })}
           onClose={closeInspect}
+        />
+      )}
+
+      {showApkDeploy && (
+        <ApkDeployModal
+          apiUrl={API_URL}
+          connected={connected}
+          devices={devices}
+          selected={selected}
+          usbReadyCount={readyUsbDevices.length}
+          latestAgentVersion={latestAgentVersion}
+          onInstalled={() => {
+            void refreshAdb(true);
+            void handleFetchApps();
+          }}
+          onClose={() => setShowApkDeploy(false)}
         />
       )}
 

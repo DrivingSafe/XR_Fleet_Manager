@@ -1,12 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import cors from 'cors';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AdbBackupExecutor } from './adb/AdbBackupExecutor';
 import { AdbMirrorManager } from './adb/AdbMirrorManager';
+import { installApkBatch, resolveBundledAgentApk } from './adb/ApkInstaller';
 import { detectHostWifi, type WifiSecurity } from './adb/HostWifi';
 import { connectUsbDeviceWifi, pickMatchingLanIp, provisionUsbQuest, type WifiSyncOptions } from './adb/UsbProvisioner';
 import { WirelessAdbManager } from './adb/WirelessAdbManager';
@@ -408,6 +412,128 @@ app.post(
       wifi,
     );
     res.status(result.ok ? 200 : 400).json(result);
+  }),
+);
+
+/**
+ * POST /api/apk/install?filename=app.apk&targets=S1,S2&reinstall=1&wifiConcurrency=3
+ * 대용량 .apk 바이너리를 디스크 임시 파일로 스트리밍 수신 후 USB(우선) + 무선 ADB로 병렬 일괄 설치한다.
+ */
+app.post(
+  '/api/apk/install',
+  asyncRoute(async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const rawName = typeof req.query.filename === 'string' ? req.query.filename : 'upload.apk';
+    const cleanBase = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeName = cleanBase.toLowerCase().endsWith('.apk') ? cleanBase : `${cleanBase}.apk`;
+    const tmpApk = path.join(os.tmpdir(), `questmdm-${randomUUID()}-${safeName}`);
+
+    const targetsRaw = typeof req.query.targets === 'string' ? req.query.targets.trim() : '';
+    const selectedSerials = targetsRaw
+      ? targetsRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+    const reinstallOnConflict = req.query.reinstall !== '0';
+    const wifiConcurrency = Math.max(1, Math.min(8, Number(req.query.wifiConcurrency ?? 3) || 3));
+
+    try {
+      await pipeline(req, fs.createWriteStream(tmpApk));
+      const stat = fs.statSync(tmpApk);
+      if (stat.size < 1024) {
+        res.status(400).json({ ok: false, message: '업로드된 APK 파일이 비어 있거나 유효하지 않습니다.' });
+        return;
+      }
+      log(
+        `[api] batch APK install '${safeName}' (${(stat.size / (1024 * 1024)).toFixed(1)} MB, targets=${
+          selectedSerials ? selectedSerials.length : 'ALL'
+        })`,
+      );
+      const summary = await installApkBatch({
+        apkPath: tmpApk,
+        devices: registry.list(),
+        selectedSerials,
+        reinstallOnConflict,
+        wifiConcurrency,
+        wsPort: WS_PORT,
+        log,
+      });
+      res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+    } finally {
+      try {
+        fs.rmSync(tmpApk, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }),
+);
+
+/**
+ * POST /api/apk/install-path  { apkPath: string, targets?: string[], reinstallOnConflict?: boolean, wifiConcurrency?: number }
+ * 관제 서버 PC 로컬 디스크의 .apk 경로를 직접 지정해 일괄 설치한다.
+ */
+app.post(
+  '/api/apk/install-path',
+  asyncRoute(async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const apkPath = typeof req.body?.apkPath === 'string' ? req.body.apkPath.trim().replace(/^"+|"+$/g, '') : '';
+    if (!apkPath || !apkPath.toLowerCase().endsWith('.apk') || !fs.existsSync(apkPath)) {
+      res.status(400).json({ ok: false, message: '유효한 로컬 .apk 파일 경로를 입력해 주세요.' });
+      return;
+    }
+    const selectedSerials = Array.isArray(req.body?.targets)
+      ? (req.body.targets as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : undefined;
+    const reinstallOnConflict = req.body?.reinstallOnConflict !== false;
+    const wifiConcurrency = Math.max(1, Math.min(8, Number(req.body?.wifiConcurrency ?? 3) || 3));
+
+    log(`[api] batch APK install from path '${apkPath}' (targets=${selectedSerials ? selectedSerials.length : 'ALL'})`);
+    const summary = await installApkBatch({
+      apkPath,
+      devices: registry.list(),
+      selectedSerials,
+      reinstallOnConflict,
+      wifiConcurrency,
+      wsPort: WS_PORT,
+      log,
+    });
+    res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+  }),
+);
+
+/**
+ * POST /api/apk/install-agent  { targets?: string[] }
+ * USB + 무선 ADB 전체(또는 선택) 기기에 최신 Quest Agent APK를 일괄 업데이트한다.
+ */
+app.post(
+  '/api/apk/install-agent',
+  asyncRoute(async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const agentApk = resolveBundledAgentApk();
+    if (!agentApk) {
+      res.status(404).json({ ok: false, message: '관제 서버에서 prebuilt/quest-agent-debug.apk 를 찾을 수 없습니다.' });
+      return;
+    }
+    const selectedSerials = Array.isArray(req.body?.targets)
+      ? (req.body.targets as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : undefined;
+
+    log(`[api] batch Agent APK update (v${LATEST_AGENT_VERSION}, targets=${selectedSerials ? selectedSerials.length : 'ALL'})`);
+    const summary = await installApkBatch({
+      apkPath: agentApk,
+      devices: registry.list(),
+      selectedSerials,
+      reinstallOnConflict: true,
+      isAgentUpdate: true,
+      wsPort: WS_PORT,
+      log,
+    });
+    res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
   }),
 );
 

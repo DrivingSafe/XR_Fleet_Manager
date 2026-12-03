@@ -24,6 +24,7 @@ interface Props {
   onToggleGridMirror: () => void;
   onFetchApps: () => Promise<InstalledApp[]>;
   onSend: (req: Omit<CommandRequest, 'target'>) => void;
+  onOpenApkDeploy?: () => void;
 }
 
 type KioskMode = 'keep' | 'on' | 'off';
@@ -95,6 +96,7 @@ export default function BulkControlBar({
   onToggleGridMirror,
   onFetchApps,
   onSend,
+  onOpenApkDeploy,
 }: Props) {
   const [pkg, setPkg] = useState(safeGet);
   const [favorites, setFavorites] = useState<FavoriteApp[]>(safeGetFavorites);
@@ -335,6 +337,17 @@ export default function BulkControlBar({
         >
           🌐 WebXR
         </button>
+        {onOpenApkDeploy && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onOpenApkDeploy}
+            className={`${btn} bg-slate-800 text-emerald-300 ring-1 ring-slate-700 hover:bg-slate-700`}
+            title="USB 및 무선 ADB 기기 전체/선택 대상에 APK 파일을 한 번에 병렬 설치"
+          >
+            📦 APK 설치
+          </button>
+        )}
       </div>
 
       {/* WebXR 일괄 실행 바 */}
