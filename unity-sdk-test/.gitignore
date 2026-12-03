@@ -2,8 +2,12 @@
 /Temp/
 /Logs/
 /obj/
+/Build/
 /Builds/
 /UserSettings/
+/.utmp/
+/Assets/_Recovery/
+/Assets/_Recovery.meta
 *.csproj
 *.sln
 # unity-sdk/QuestMdmClient.cs 의 자동 복사본 (원본은 ../unity-sdk)

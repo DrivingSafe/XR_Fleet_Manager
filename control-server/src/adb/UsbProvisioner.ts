@@ -9,7 +9,7 @@ import type { WifiSecurity } from './HostWifi';
 
 const execFileAsync = promisify(execFile);
 
-const AGENT_PKG = 'com.questmdm.agent';
+export const AGENT_PKG = 'com.questmdm.agent';
 
 export interface WifiSyncOptions {
   ssid: string;
@@ -31,7 +31,7 @@ function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-function resolveAgentApk(): string | null {
+export function resolveAgentApk(): string | null {
   const root = path.resolve(__dirname, '../../..');
   const candidates = [
     path.join(root, 'quest-agent/app/build/outputs/apk/debug/app-debug.apk'),
@@ -79,7 +79,7 @@ export function pickMatchingLanIp(deviceWifiIp?: string): string | null {
   return list[0].ip;
 }
 
-function escapeXml(s: string): string {
+export function escapeXml(s: string): string {
   return s
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -103,24 +103,36 @@ async function readDeviceWifiIp(adb: string, serial: string): Promise<string | u
   }
 }
 
-/**
- * 인터넷 없는 오프라인(폐쇄망) 공유기에서도 Quest 가 Wi-Fi 를 끊거나 다른 망으로 이탈하지 않도록
- * captive portal 검사 비활성화, 인터넷 없는 Wi-Fi 유지(avoid_bad_wifi=0), 슬립 시 Wi-Fi 상시 유지(wifi_sleep_policy=2) 적용.
- */
+const OFFLINE_WIFI_SHELL =
+  'settings put global captive_portal_mode 0; ' +
+  'settings put global captive_portal_detection_enabled 0; ' +
+  'settings put global network_avoid_bad_wifi 0; ' +
+  'settings put global wifi_sleep_policy 2; ' +
+  'settings put global wifi_watchdog_on 0';
+
 async function applyOfflineWifiSettings(adb: string, serial: string): Promise<void> {
+  await runAdb(adb, ['-s', serial, 'shell', OFFLINE_WIFI_SHELL], 5_000).catch(() => '');
+}
+
+/**
+ * Agent 필수 권한(appops + 절전 예외) 및 폐쇄망 공유기 Wi-Fi 유지 설정을 단일 ADB 셸 호출로 일괄 적용한다.
+ */
+export async function grantAgentPermissions(adb: string, adbTarget: string): Promise<void> {
   await runAdb(
     adb,
     [
       '-s',
-      serial,
+      adbTarget,
       'shell',
-      'settings put global captive_portal_mode 0; ' +
-        'settings put global captive_portal_detection_enabled 0; ' +
-        'settings put global network_avoid_bad_wifi 0; ' +
-        'settings put global wifi_sleep_policy 2; ' +
-        'settings put global wifi_watchdog_on 0',
+      `appops set ${AGENT_PKG} GET_USAGE_STATS allow; ` +
+        `appops set ${AGENT_PKG} SYSTEM_ALERT_WINDOW allow; ` +
+        `appops set ${AGENT_PKG} RUN_ANY_IN_BACKGROUND allow; ` +
+        `appops set ${AGENT_PKG} PROJECT_MEDIA allow; ` +
+        `appops set ${AGENT_PKG} WRITE_SETTINGS allow; ` +
+        `dumpsys deviceidle whitelist +${AGENT_PKG} >/dev/null 2>&1; ` +
+        OFFLINE_WIFI_SHELL,
     ],
-    5_000,
+    10_000,
   ).catch(() => '');
 }
 
@@ -334,13 +346,7 @@ export async function provisionUsbQuest(
       }
     }
 
-    await runAdb(adb, ['-s', serial, 'shell', 'appops', 'set', AGENT_PKG, 'GET_USAGE_STATS', 'allow']);
-    await runAdb(adb, ['-s', serial, 'shell', 'appops', 'set', AGENT_PKG, 'SYSTEM_ALERT_WINDOW', 'allow']);
-    await runAdb(adb, ['-s', serial, 'shell', 'appops', 'set', AGENT_PKG, 'RUN_ANY_IN_BACKGROUND', 'allow']);
-    await runAdb(adb, ['-s', serial, 'shell', 'appops', 'set', AGENT_PKG, 'PROJECT_MEDIA', 'allow']);
-    await runAdb(adb, ['-s', serial, 'shell', 'appops', 'set', AGENT_PKG, 'WRITE_SETTINGS', 'allow']);
-    await runAdb(adb, ['-s', serial, 'shell', 'dumpsys', 'deviceidle', 'whitelist', `+${AGENT_PKG}`]);
-    await applyOfflineWifiSettings(adb, serial);
+    await grantAgentPermissions(adb, serial);
     await runAdb(
       adb,
       [

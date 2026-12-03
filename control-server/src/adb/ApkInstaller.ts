@@ -4,10 +4,17 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { DeviceSnapshot } from '../types/protocol';
 import { resolveAdbBin } from './AdbBackupExecutor';
-import { pickMatchingLanIp } from './UsbProvisioner';
+import {
+  AGENT_PKG,
+  escapeXml,
+  grantAgentPermissions,
+  pickMatchingLanIp,
+  resolveAgentApk,
+} from './UsbProvisioner';
 
 const execFileAsync = promisify(execFile);
-const AGENT_PKG = 'com.questmdm.agent';
+
+export { resolveAgentApk as resolveBundledAgentApk };
 
 export interface ApkDeviceInstallResult {
   serial: string;
@@ -64,24 +71,6 @@ async function runAdb(adb: string, args: string[], timeoutMs = 30_000): Promise<
   return `${stdout}\n${stderr}`.trim();
 }
 
-export function resolveBundledAgentApk(): string | null {
-  const root = path.resolve(__dirname, '../../..');
-  const candidates = [
-    path.join(root, 'quest-agent/app/build/outputs/apk/debug/app-debug.apk'),
-    path.join(root, 'prebuilt/quest-agent-debug.apk'),
-  ];
-  return candidates.find((p) => fs.existsSync(p)) ?? null;
-}
-
-function escapeXml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
 async function detectPackageNameFromInstallError(errText: string): Promise<string | undefined> {
   const m = errText.match(/Package\s+([a-zA-Z0-9_.]+)\s+signatures do not match/i);
   return m?.[1];
@@ -95,25 +84,7 @@ async function configureAgentPostInstall(
   deviceIp: string | undefined,
   wsPort: number,
 ): Promise<void> {
-  const perms = [
-    ['shell', 'appops', 'set', AGENT_PKG, 'GET_USAGE_STATS', 'allow'],
-    ['shell', 'appops', 'set', AGENT_PKG, 'SYSTEM_ALERT_WINDOW', 'allow'],
-    ['shell', 'appops', 'set', AGENT_PKG, 'RUN_ANY_IN_BACKGROUND', 'allow'],
-    ['shell', 'appops', 'set', AGENT_PKG, 'PROJECT_MEDIA', 'allow'],
-    ['shell', 'appops', 'set', AGENT_PKG, 'WRITE_SETTINGS', 'allow'],
-    ['shell', 'dumpsys', 'deviceidle', 'whitelist', `+${AGENT_PKG}`],
-    [
-      'shell',
-      'settings put global captive_portal_mode 0; ' +
-        'settings put global captive_portal_detection_enabled 0; ' +
-        'settings put global network_avoid_bad_wifi 0; ' +
-        'settings put global wifi_sleep_policy 2; ' +
-        'settings put global wifi_watchdog_on 0',
-    ],
-  ];
-  for (const args of perms) {
-    await runAdb(adb, ['-s', adbTarget, ...args], 8_000).catch(() => '');
-  }
+  await grantAgentPermissions(adb, adbTarget);
 
   let effectiveIp = deviceIp && deviceIp !== '0.0.0.0' ? deviceIp : undefined;
   if (!effectiveIp) {

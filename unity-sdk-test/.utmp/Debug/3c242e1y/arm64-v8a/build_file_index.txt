@@ -1,3 +1,0 @@
-D:\Develop\XR Fleet management\quest-mdm-system\unity-sdk-test\Library\Bee\Android\Prj\IL2CPP\Gradle\unityLibrary\src\main\cpp\CMakeLists.txt
-D:\Develop\XR Fleet management\quest-mdm-system\unity-sdk-test\Library\Bee\Android\Prj\IL2CPP\Gradle\unityLibrary\src\main\cpp\FramePacing\CMakeLists.txt
-D:\Develop\XR Fleet management\quest-mdm-system\unity-sdk-test\Library\Bee\Android\Prj\IL2CPP\Gradle\unityLibrary\src\main\cpp\GameActivity\CMakeLists.txt

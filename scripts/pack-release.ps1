@@ -16,12 +16,6 @@ if (Test-Path $agentApk) {
     Write-Host "Copied prebuilt/quest-agent-debug.apk" -ForegroundColor Green
 }
 
-$sdkApk = Join-Path $Root "unity-sdk-test\Builds\sdktest.apk"
-if (Test-Path $sdkApk) {
-    Copy-Item $sdkApk (Join-Path $prebuilt "sdktest.apk") -Force
-    Write-Host "Copied prebuilt/sdktest.apk" -ForegroundColor Green
-}
-
 $outDir = Join-Path $Root "dist-release"
 $stage = Join-Path $outDir "stage"
 $zipPath = Join-Path $outDir "quest-mdm-release.zip"
@@ -30,18 +24,18 @@ if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 # 루트 파일 복사
-foreach ($f in @("start-mdm.bat", ".gitignore", "README_COMPANY.md", "MANUAL.md", "HANDBACK.md")) {
+foreach ($f in @("start-mdm.bat", ".gitattributes", ".gitignore", "README_COMPANY.md", "MANUAL.md")) {
     $src = Join-Path $Root $f
     if (Test-Path $src) { Copy-Item $src $stage -Force }
 }
 
-# 필요한 디렉터리 복사 (node_modules, dist, build, log 제외)
-$copyDirs = @("control-server", "admin-dashboard", "unity-sdk", "prebuilt", "scripts", "docs")
+# 필요한 디렉터리 복사 (node_modules, dist, build, certs, tools, log 제외)
+$copyDirs = @("control-server", "admin-dashboard", "webxr-apps", "unity-sdk", "prebuilt", "scripts", "docs")
 foreach ($d in $copyDirs) {
     $srcDir = Join-Path $Root $d
     if (-not (Test-Path $srcDir)) { continue }
     $dstDir = Join-Path $stage $d
-    $null = robocopy $srcDir $dstDir /E /XD node_modules dist .git /XF *.log /NFL /NDL /NJH /NJS /nc /ns /np
+    $null = robocopy $srcDir $dstDir /E /XD node_modules dist certs tools data .git /XF *.log /NFL /NDL /NJH /NJS /nc /ns /np
 }
 
 Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force

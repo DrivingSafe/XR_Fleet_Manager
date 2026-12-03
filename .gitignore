@@ -5,6 +5,7 @@ data/
 logs/
 _handoff/
 *.log
+*.tmp
 .env
 certs/
 
@@ -25,3 +26,12 @@ prebuilt/tools/
 [Ll]ibrary/
 [Tt]emp/
 [Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]serSettings/
+.utmp/
+**/Assets/_Recovery/
+**/Assets/_Recovery.meta
+*.csproj
+*.sln
