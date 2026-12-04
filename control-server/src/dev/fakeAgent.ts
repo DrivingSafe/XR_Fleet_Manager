@@ -160,6 +160,8 @@ class FakeQuest {
         return ['SUCCESS', p.enabled === false ? 'keep-awake disabled' : 'keep-awake enabled'];
       case 'SET_ATTENTION':
         return ['SUCCESS', p.enabled === false ? 'attention overlay hidden' : 'attention overlay shown'];
+      case 'CONFIGURE_SERVER':
+        return ['SUCCESS', `server configured (${p.serverUrl ?? 'history updated'})`];
       case 'CLOSE_POPUPS':
         return ['SUCCESS', p.goHome ? 'sent HOME' : 'closed popups / BACK'];
       case 'SET_GUARDIAN':

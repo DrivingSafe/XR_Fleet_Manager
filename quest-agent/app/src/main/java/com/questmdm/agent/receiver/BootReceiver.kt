@@ -40,6 +40,10 @@ class BootReceiver : BroadcastReceiver() {
                 config.serverUrl = it
                 Log.i(TAG, "Provisioned serverUrl = $it")
             }
+            intent.getStringExtra("serverHistory")?.takeIf { it.isNotBlank() }?.let { raw ->
+                config.rememberServers(raw.split(',', '\n'))
+                Log.i(TAG, "Provisioned serverHistory (${config.serverHistory.size} urls)")
+            }
             intent.getStringExtra("alias")?.takeIf { it.isNotBlank() }?.let {
                 config.alias = it
                 Log.i(TAG, "Provisioned alias = $it")

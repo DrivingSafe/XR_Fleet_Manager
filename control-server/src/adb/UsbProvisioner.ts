@@ -27,7 +27,7 @@ export interface ProvisionResult {
   message: string;
 }
 
-function shQuote(s: string): string {
+export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -40,12 +40,12 @@ export function resolveAgentApk(): string | null {
   return candidates.find((p) => fs.existsSync(p)) ?? null;
 }
 
-interface LanCandidate {
+export interface LanCandidate {
   ip: string;
   isHotspot: boolean;
 }
 
-function listLanIps(): LanCandidate[] {
+export function listLanIps(): LanCandidate[] {
   const nets = os.networkInterfaces();
   const candidates: LanCandidate[] = [];
   for (const [name, addrs] of Object.entries(nets)) {
@@ -103,7 +103,7 @@ async function readDeviceWifiIp(adb: string, serial: string): Promise<string | u
   }
 }
 
-const OFFLINE_WIFI_SHELL =
+export const OFFLINE_WIFI_SHELL =
   'settings put global captive_portal_mode 0; ' +
   'settings put global captive_portal_detection_enabled 0; ' +
   'settings put global network_avoid_bad_wifi 0; ' +

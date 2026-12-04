@@ -111,6 +111,7 @@ export const COMMAND_ACTIONS = [
   'SET_KEEP_AWAKE',
   'SET_GUARDIAN',
   'SET_ATTENTION',
+  'CONFIGURE_SERVER',
   'CLOSE_POPUPS',
   'REBOOT_DEVICE',
   'SHUTDOWN_DEVICE',
@@ -161,6 +162,12 @@ export interface CommandParams {
   message?: string;
   /** CLOSE_POPUPS: true 면 홈 화면으로 이동 */
   goHome?: boolean;
+  /** CONFIGURE_SERVER: 기본 관제 PC WebSocket URL */
+  serverUrl?: string;
+  /** CONFIGURE_SERVER: 기기에 기억시킬 다중 관제 PC WebSocket URL 목록 */
+  serverHistory?: string[];
+  /** CONFIGURE_SERVER: serverUrl 변경 시 즉시 재접속 여부 */
+  reconnect?: boolean;
 }
 
 export interface CommandMessage {
@@ -241,6 +248,7 @@ export const EXECUTION_MATRIX: Record<CommandAction, ExecutionPath> = {
   SET_KEEP_AWAKE: 'AGENT_THEN_ADB',
   SET_GUARDIAN: 'ADB_PREFERRED',
   SET_ATTENTION: 'AGENT_ONLY',
+  CONFIGURE_SERVER: 'AGENT_THEN_ADB',
   CLOSE_POPUPS: 'ADB_PREFERRED',
   REBOOT_DEVICE: 'ADB_PREFERRED',
   SHUTDOWN_DEVICE: 'ADB_PREFERRED',
@@ -292,6 +300,17 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
       return params.goHome
         ? 'am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1; input keyevent KEYCODE_HOME'
         : 'am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1; input keyevent KEYCODE_BACK';
+    case 'CONFIGURE_SERVER': {
+      const url = params.serverUrl?.trim();
+      const hist = Array.isArray(params.serverHistory)
+        ? params.serverHistory.filter((u) => /^wss?:\/\/[^\s'"]+$/i.test(u)).join(',')
+        : '';
+      if (!url && !hist) return null;
+      if (url && !/^wss?:\/\/[^\s'"]+$/i.test(url)) return null;
+      const urlArg = url ? ` --es serverUrl '${url.replace(/'/g, `'\\''`)}'` : '';
+      const histArg = hist ? ` --es serverHistory '${hist.replace(/'/g, `'\\''`)}'` : '';
+      return `am broadcast -a com.questmdm.agent.action.PROVISION -n com.questmdm.agent/.receiver.BootReceiver -f 0x00000020${urlArg}${histArg}`;
+    }
     case 'REBOOT_DEVICE':
       return 'reboot';
     case 'SHUTDOWN_DEVICE':
@@ -391,7 +410,10 @@ function isParamsObj(p: unknown): boolean {
     (p.alias === undefined || isStr(p.alias)) &&
     (p.url === undefined || isStr(p.url)) &&
     (p.useLocalTunnel === undefined || isBool(p.useLocalTunnel)) &&
-    (p.appendAlias === undefined || isBool(p.appendAlias))
+    (p.appendAlias === undefined || isBool(p.appendAlias)) &&
+    (p.serverUrl === undefined || isStr(p.serverUrl)) &&
+    (p.serverHistory === undefined || (Array.isArray(p.serverHistory) && p.serverHistory.every(isStr))) &&
+    (p.reconnect === undefined || isBool(p.reconnect))
   );
 }
 

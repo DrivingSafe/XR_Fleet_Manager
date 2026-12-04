@@ -62,11 +62,15 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
 import kotlin.random.Random
 
@@ -190,9 +194,10 @@ class AgentForegroundService :
     private val reconnectRunnable = Runnable {
         reconnectScheduled = false
         if (reconnectAttempt >= 1) {
-            discoverServerUrl()?.let { found ->
+            val scanSubnet = reconnectAttempt == 1 || reconnectAttempt % 3 == 0
+            discoverServerUrl(scanSubnet = scanSubnet)?.let { found ->
                 if (found != config.serverUrl) {
-                    Log.i(TAG, "Auto-discovered new control server: ${config.serverUrl} → $found")
+                    Log.i(TAG, "Auto-discovered control server: ${config.serverUrl} → $found")
                     config.serverUrl = found
                 }
             }
@@ -336,7 +341,7 @@ class AgentForegroundService :
                 Log.i(TAG, "Wi-Fi network available: $network")
                 worker.post {
                     if (!wsConnected) {
-                        discoverServerUrl()?.let { found ->
+                        discoverServerUrl(scanSubnet = true)?.let { found ->
                             if (found != config.serverUrl) {
                                 Log.i(TAG, "Auto-discovered control server on network change: ${config.serverUrl} → $found")
                                 config.serverUrl = found
@@ -377,7 +382,7 @@ class AgentForegroundService :
         }
         val gen = ++connectionGeneration
         Log.i(TAG, "Connecting to $url (gen=$gen, attempt=$reconnectAttempt)")
-        webSocket = okHttp.newWebSocket(request, SocketListener(gen))
+        webSocket = okHttp.newWebSocket(request, SocketListener(gen, url))
     }
 
     private fun reconnectNow() {
@@ -422,13 +427,17 @@ class AgentForegroundService :
         scheduleReconnect()
     }
 
-    private inner class SocketListener(private val gen: Int) : WebSocketListener() {
+    private inner class SocketListener(
+        private val gen: Int,
+        private val connectedUrl: String,
+    ) : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             worker.post {
                 if (gen != connectionGeneration) return@post
-                Log.i(TAG, "WebSocket connected (gen=$gen)")
+                Log.i(TAG, "WebSocket connected to $connectedUrl (gen=$gen)")
                 wsConnected = true
                 reconnectAttempt = 0
+                config.rememberServer(connectedUrl)
                 sendTelemetry()             // 연결 즉시 1회 송신 → 서버에 기기 등록
             }
         }
@@ -459,9 +468,62 @@ class AgentForegroundService :
         return ws.send(json.toString())
     }
 
-    private fun discoverServerUrl(): String? {
-        val localIp = currentIpv4()
-        if (localIp == "0.0.0.0") return null
+    /**
+     * 관제 PC WebSocket 포트(:8080)에 경량 HTTP 검증을 수행해 실제 XR Fleet 관제 서버인지 확인한다.
+     * - 신버전 서버: GET /questmdm-ping → "QUESTMDM_PONG ws://<ip>:<port>"
+     * - 구버전 서버 폴백: :8080 에서 426 Upgrade Required 수신 시 :3000/api/health 의 latestAgentVersion 확인
+     */
+    private fun probeControlServerHost(host: String, wsPort: Int = 8080, timeoutMs: Int = 320): String? {
+        if (host.isBlank() || host == "0.0.0.0") return null
+        try {
+            Socket().use { sock ->
+                sock.tcpNoDelay = true
+                sock.soTimeout = timeoutMs
+                sock.connect(InetSocketAddress(host, wsPort), timeoutMs)
+                val req = "GET /questmdm-ping HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n"
+                sock.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
+                sock.getOutputStream().flush()
+                val buf = ByteArray(512)
+                val n = sock.getInputStream().read(buf)
+                if (n <= 0) return null
+                val resp = String(buf, 0, n, Charsets.UTF_8)
+                val pongIdx = resp.indexOf("QUESTMDM_PONG")
+                if (pongIdx >= 0) {
+                    val tail = resp.substring(pongIdx + "QUESTMDM_PONG".length).trim()
+                    val firstToken = tail.lineSequence().firstOrNull()?.trim().orEmpty()
+                    if (firstToken.startsWith("ws://") || firstToken.startsWith("wss://")) {
+                        return firstToken
+                    }
+                    return "ws://$host:$wsPort"
+                }
+                if (!resp.contains("426 Upgrade Required", ignoreCase = true)) {
+                    return null
+                }
+            }
+            // 구버전 서버 호환: :3000/api/health 확인
+            Socket().use { sock ->
+                sock.tcpNoDelay = true
+                sock.soTimeout = timeoutMs
+                sock.connect(InetSocketAddress(host, 3000), timeoutMs)
+                val req = "GET /api/health HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n"
+                sock.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
+                sock.getOutputStream().flush()
+                val buf = ByteArray(512)
+                val n = sock.getInputStream().read(buf)
+                if (n > 0) {
+                    val resp = String(buf, 0, n, Charsets.UTF_8)
+                    if (resp.contains("latestAgentVersion") || resp.contains("\"devices\"")) {
+                        return "ws://$host:$wsPort"
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        return null
+    }
+
+    private fun discoverViaUdpBroadcast(localIp: String): String? {
         val targets = linkedSetOf("255.255.255.255")
         val parts = localIp.split('.')
         if (parts.size == 4) targets.add("${parts[0]}.${parts[1]}.${parts[2]}.255")
@@ -469,7 +531,7 @@ class AgentForegroundService :
         return try {
             DatagramSocket().use { sock ->
                 sock.broadcast = true
-                sock.soTimeout = 900
+                sock.soTimeout = 650
                 val reqBytes = DISCOVERY_REQ.toByteArray(Charsets.UTF_8)
                 for (attempt in 0..1) {
                     for (host in targets) {
@@ -490,7 +552,7 @@ class AgentForegroundService :
                             return candidate
                         }
                     } catch (_: Exception) {
-                        if (attempt == 0) Thread.sleep(120)
+                        if (attempt == 0) Thread.sleep(100)
                     }
                 }
                 null
@@ -498,6 +560,82 @@ class AgentForegroundService :
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * 다단계 관제 PC 탐색:
+     *  1) 기억된 serverHistory 중 현재 서브넷(/24) 일치 주소 + 핫스팟/게이트웨이(.1, 192.168.137.1) 우선 확인
+     *  2) 나머지 기억된 serverHistory 주소 순회 확인 (라우팅된 사내망 대응)
+     *  3) UDP 브로드캐스트(:29001) 탐색
+     *  4) 방화벽이 UDP를 차단한 새 관제 PC까지 찾기 위한 현재 /24 대역 병렬 TCP(:8080) 고속 스캔
+     */
+    private fun discoverServerUrl(scanSubnet: Boolean = false): String? {
+        val localIp = currentIpv4()
+        if (localIp == "0.0.0.0") return null
+        val parts = localIp.split('.')
+        val subnetPrefix = if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}." else null
+
+        val priorityCandidates = linkedSetOf<Pair<String, Int>>()
+        val otherHistoryCandidates = linkedSetOf<Pair<String, Int>>()
+
+        for (savedUrl in config.serverHistory) {
+            val parsed = runCatching { URI(savedUrl) }.getOrNull() ?: continue
+            val host = parsed.host?.takeIf { it.isNotBlank() } ?: continue
+            val port = if (parsed.port > 0) parsed.port else 8080
+            if (subnetPrefix != null && host.startsWith(subnetPrefix)) {
+                priorityCandidates.add(host to port)
+            } else {
+                otherHistoryCandidates.add(host to port)
+            }
+        }
+
+        // Windows 모바일 핫스팟 기본 게이트웨이(192.168.137.1) 및 현재 대역 게이트웨이(.1) 최우선 후보 추가
+        if (subnetPrefix != null) {
+            priorityCandidates.add("${subnetPrefix}1" to 8080)
+        }
+        priorityCandidates.add("192.168.137.1" to 8080)
+
+        for ((host, port) in priorityCandidates) {
+            if (host == localIp) continue
+            probeControlServerHost(host, port, 320)?.let { return it }
+        }
+        for ((host, port) in otherHistoryCandidates) {
+            if (host == localIp) continue
+            probeControlServerHost(host, port, 350)?.let { return it }
+        }
+
+        discoverViaUdpBroadcast(localIp)?.let { return it }
+
+        if (!scanSubnet || subnetPrefix == null) return null
+
+        // UDP 브로드캐스트가 차단된 환경에서도 같은 Wi-Fi 의 새 관제 PC를 자동 발견 (병렬 TCP 프로브)
+        val foundRef = AtomicReference<String?>(null)
+        val pool = Executors.newFixedThreadPool(16)
+        try {
+            val tasks = ArrayList<Future<*>>(253)
+            for (lastOctet in 2..254) {
+                val host = "$subnetPrefix$lastOctet"
+                if (host == localIp) continue
+                tasks.add(
+                    pool.submit {
+                        if (foundRef.get() != null) return@submit
+                        probeControlServerHost(host, 8080, 260)?.let { url ->
+                            foundRef.compareAndSet(null, url)
+                        }
+                    }
+                )
+            }
+            val deadline = System.currentTimeMillis() + 3_200L
+            for (f in tasks) {
+                if (foundRef.get() != null) break
+                val remain = deadline - System.currentTimeMillis()
+                if (remain <= 0) break
+                runCatching { f.get(remain, TimeUnit.MILLISECONDS) }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        return foundRef.get()
     }
 
     private fun sendBinaryFrame(
@@ -681,6 +819,7 @@ class AgentForegroundService :
                 Protocol.Action.SLEEP -> reply(doSleep())
                 Protocol.Action.SET_KEEP_AWAKE -> reply(doSetKeepAwake(params))
                 Protocol.Action.SET_ATTENTION -> reply(doSetAttention(params))
+                Protocol.Action.CONFIGURE_SERVER -> reply(doConfigureServer(params))
                 Protocol.Action.CLOSE_POPUPS ->
                     reply(CommandResult.unsupported("closing system popups requires ADB privilege; use ADB fallback"))
                 Protocol.Action.REBOOT_DEVICE ->
@@ -865,6 +1004,29 @@ class AgentForegroundService :
             ?: return CommandResult.failed("alias (non-empty string) required")
         config.alias = next
         return CommandResult.success("alias updated to $next")
+    }
+
+    /** CONFIGURE_SERVER: 관제 PC 히스토리 동기화 및 필요 시 다른 관제 PC로 즉시 전환 */
+    private fun doConfigureServer(params: JSONObject): CommandResult {
+        val urls = mutableListOf<String>()
+        params.optJSONArray("serverHistory")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i).takeIf { it.isNotBlank() }?.let { urls.add(it) }
+            }
+        }
+        if (urls.isNotEmpty()) {
+            config.rememberServers(urls)
+        }
+        val targetUrl = params.stringOrNull("serverUrl")
+        val shouldSwitch = params.booleanOrNull("reconnect") ?: false
+        if (targetUrl != null) {
+            val changed = targetUrl != config.serverUrl
+            config.serverUrl = targetUrl
+            if (shouldSwitch && changed) {
+                worker.postDelayed({ reconnectNow() }, 250L)
+            }
+        }
+        return CommandResult.success("remembered=${config.serverHistory.size}, primary=${config.serverUrl}")
     }
 
     /** SET_VOLUME: 미디어 볼륨(STREAM_MUSIC) 0~100% 설정 */

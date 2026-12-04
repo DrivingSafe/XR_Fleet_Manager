@@ -25,6 +25,7 @@ interface Props {
   onFetchApps: () => Promise<InstalledApp[]>;
   onSend: (req: Omit<CommandRequest, 'target'>) => void;
   onOpenApkDeploy?: () => void;
+  onOpenEnvPresets?: () => void;
 }
 
 type KioskMode = 'keep' | 'on' | 'off';
@@ -97,6 +98,7 @@ export default function BulkControlBar({
   onFetchApps,
   onSend,
   onOpenApkDeploy,
+  onOpenEnvPresets,
 }: Props) {
   const [pkg, setPkg] = useState(safeGet);
   const [favorites, setFavorites] = useState<FavoriteApp[]>(safeGetFavorites);
@@ -346,6 +348,17 @@ export default function BulkControlBar({
             title="USB 및 무선 ADB 기기 전체/선택 대상에 APK 파일을 한 번에 병렬 설치"
           >
             📦 APK 설치
+          </button>
+        )}
+        {onOpenEnvPresets && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onOpenEnvPresets}
+            className={`${btn} bg-slate-800 text-amber-300 ring-1 ring-slate-700 hover:bg-slate-700`}
+            title="기억된 Wi-Fi·핫스팟·관제 PC 프리셋 선택 및 무선 일괄 전환"
+          >
+            📡 망·PC
           </button>
         )}
       </div>

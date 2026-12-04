@@ -21,6 +21,7 @@ class AgentConfig(context: Context) {
         private const val PREFS = "questmdm_agent"
 
         private const val KEY_SERVER_URL = "serverUrl"
+        private const val KEY_SERVER_HISTORY = "serverHistory"
         private const val KEY_ALIAS = "alias"
         private const val KEY_SERIAL = "serial"
         private const val KEY_KIOSK_ENABLED = "kioskEnabled"
@@ -29,6 +30,7 @@ class AgentConfig(context: Context) {
         private const val KEY_DEVICE_TYPE = "deviceType"
         private const val KEY_KEEP_AWAKE = "keepAwake"
         private const val KEY_SAVED_BRIGHTNESS = "savedBrightness"
+        private const val MAX_SERVER_HISTORY = 12
 
         const val DEFAULT_SERVER_URL = "ws://192.168.0.10:8080"
 
@@ -45,7 +47,54 @@ class AgentConfig(context: Context) {
 
     var serverUrl: String
         get() = prefs.getString(KEY_SERVER_URL, null) ?: DEFAULT_SERVER_URL
-        set(value) = prefs.edit().putString(KEY_SERVER_URL, value.trim()).apply()
+        set(value) {
+            val clean = value.trim()
+            if (clean.isEmpty()) return
+            prefs.edit().putString(KEY_SERVER_URL, clean).apply()
+            rememberServer(clean)
+        }
+
+    /** 최근 접속/등록된 관제 PC WebSocket URL 목록 (현재 serverUrl 우선, 최대 12개 유지) */
+    val serverHistory: List<String>
+        get() {
+            val ordered = linkedSetOf<String>()
+            val primary = serverUrl.trim()
+            if (primary.startsWith("ws://") || primary.startsWith("wss://")) {
+                ordered.add(primary)
+            }
+            val raw = prefs.getString(KEY_SERVER_HISTORY, null).orEmpty()
+            for (item in raw.split('\n', ',')) {
+                val u = item.trim()
+                if (u.startsWith("ws://") || u.startsWith("wss://")) {
+                    ordered.add(u)
+                }
+            }
+            return ordered.take(MAX_SERVER_HISTORY)
+        }
+
+    fun rememberServer(url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("ws://") && !clean.startsWith("wss://")) return
+        val merged = linkedSetOf(clean)
+        merged.addAll(serverHistory)
+        prefs.edit()
+            .putString(KEY_SERVER_HISTORY, merged.take(MAX_SERVER_HISTORY).joinToString("\n"))
+            .apply()
+    }
+
+    fun rememberServers(urls: Collection<String>) {
+        val merged = linkedSetOf<String>()
+        merged.addAll(serverHistory)
+        for (raw in urls) {
+            val clean = raw.trim()
+            if (clean.startsWith("ws://") || clean.startsWith("wss://")) {
+                merged.add(clean)
+            }
+        }
+        prefs.edit()
+            .putString(KEY_SERVER_HISTORY, merged.take(MAX_SERVER_HISTORY).joinToString("\n"))
+            .apply()
+    }
 
     var alias: String
         get() = prefs.getString(KEY_ALIAS, null) ?: "Quest-${serial.takeLast(4)}"

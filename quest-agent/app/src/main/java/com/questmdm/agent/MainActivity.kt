@@ -32,6 +32,9 @@ class MainActivity : Activity() {
             config.serverUrl = it
             Log.i(TAG, "serverUrl = $it")
         }
+        intent?.getStringExtra("serverHistory")?.takeIf { it.isNotBlank() }?.let { raw ->
+            config.rememberServers(raw.split(',', '\n'))
+        }
         intent?.getStringExtra("alias")?.takeIf { it.isNotBlank() }?.let {
             config.alias = it
             Log.i(TAG, "alias = $it")

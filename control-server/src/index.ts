@@ -12,6 +12,7 @@ import { AdbBackupExecutor } from './adb/AdbBackupExecutor';
 import { AdbMirrorManager } from './adb/AdbMirrorManager';
 import { installApkBatch, resolveBundledAgentApk } from './adb/ApkInstaller';
 import { detectHostWifi, type WifiSecurity } from './adb/HostWifi';
+import { applyWifiBatch, NetworkPresetsStore } from './adb/NetworkPresets';
 import { connectUsbDeviceWifi, pickMatchingLanIp, provisionUsbQuest, type WifiSyncOptions } from './adb/UsbProvisioner';
 import { WirelessAdbManager } from './adb/WirelessAdbManager';
 import { CommandRouter } from './core/CommandRouter';
@@ -38,6 +39,21 @@ process.on('unhandledRejection', (reason) => {
 
 const profiles = new DeviceProfileRegistry(path.resolve(__dirname, '../data/device-profiles.json'), log);
 const registry = new DeviceRegistry(undefined, path.resolve(__dirname, '../data/devices.json'), profiles);
+const networkPresets = new NetworkPresetsStore(path.resolve(__dirname, '../data/network-presets.json'));
+networkPresets.syncCurrentHostPc(WS_PORT);
+void detectHostWifi()
+  .then((info) => {
+    if (info.ok && info.ssid) {
+      networkPresets.upsertWifiPreset({
+        label: info.source === 'hotspot' ? `핫스팟 (${info.ssid})` : info.ssid,
+        ssid: info.ssid,
+        password: info.password ?? '',
+        security: info.security ?? 'wpa2',
+        isHotspot: info.source === 'hotspot',
+      });
+    }
+  })
+  .catch(() => {});
 const adb = new AdbBackupExecutor({
   adbServerHost: ADB_SERVER_HOST,
   adbServerPort: ADB_SERVER_PORT,
@@ -93,10 +109,26 @@ const adbMirror = new AdbMirrorManager(
 registry.start();
 
 // ═══════════════════════════════════════════ WebSocket :8080
-//   /dashboard  → 관리자 대시보드 (서버→클라이언트 푸시)
-//   그 외 경로   → Quest Agent
+//   /dashboard      → 관리자 대시보드 (서버→클라이언트 푸시)
+//   /questmdm-ping  → Agent 방화벽/서브넷 자동 탐색용 경량 HTTP 검증 응답
+//   그 외 경로       → Quest Agent
 
-const wss = new WebSocketServer({ port: WS_PORT, perMessageDeflate: false });
+const wsHttpServer = http.createServer((req, res) => {
+  if ((req.url ?? '').startsWith('/questmdm-ping')) {
+    const remoteIp = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+    const serverIp = pickMatchingLanIp(remoteIp || undefined);
+    const body = serverIp ? `QUESTMDM_PONG ws://${serverIp}:${WS_PORT}` : 'QUESTMDM_PONG';
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(body);
+    return;
+  }
+  res.writeHead(426, { 'Content-Type': 'text/plain' });
+  res.end('Upgrade Required');
+});
+wsHttpServer.on('error', (err: NodeJS.ErrnoException) => {
+  log(`[ws-http] :${WS_PORT} error: ${err.message}`);
+});
+const wss = new WebSocketServer({ server: wsHttpServer, perMessageDeflate: false });
 const dashboards = new Set<WebSocket>();
 const alive = new WeakMap<WebSocket, boolean>();
 
@@ -144,6 +176,22 @@ registry.onUpdate((device, shouldBroadcast) => {
         .then(() => log(`[guardian] auto-disabled on ${device.alias} (${device.ip})`))
         .catch(() => {});
     }, 1_500).unref();
+  }
+
+  // 온라인 전환 시 관제 서버에 등록된 다중 관제 PC 주소 목록을 기기 Agent 에 자동 동기화
+  if (!wasOnline && isOnline && device.agentConnected) {
+    const knownUrls = networkPresets.getAllKnownServerUrls(WS_PORT);
+    if (knownUrls.length > 0) {
+      setTimeout(() => {
+        void router
+          .dispatch({
+            target: device.serial,
+            action: 'CONFIGURE_SERVER',
+            params: { serverHistory: knownUrls },
+          })
+          .catch(() => {});
+      }, 1_200).unref();
+    }
   }
 
   adbMirror.onDeviceUpdate(device);
@@ -273,7 +321,7 @@ function readLatestAgentVersion(): string {
   } catch {
     /* ignore */
   }
-  return '1.1.0';
+  return '1.3.0';
 }
 
 const LATEST_AGENT_VERSION = readLatestAgentVersion();
@@ -371,7 +419,17 @@ function parseWifiOptions(raw: unknown): WifiSyncOptions | undefined {
 app.get(
   '/api/wifi/host',
   asyncRoute(async (_req, res) => {
-    res.json(await detectHostWifi());
+    const info = await detectHostWifi();
+    if (info.ok && info.ssid) {
+      networkPresets.upsertWifiPreset({
+        label: info.source === 'hotspot' ? `핫스팟 (${info.ssid})` : info.ssid,
+        ssid: info.ssid,
+        password: info.password ?? '',
+        security: info.security ?? 'wpa2',
+        isHotspot: info.source === 'hotspot',
+      });
+    }
+    res.json(info);
   }),
 );
 
@@ -383,12 +441,152 @@ app.post(
       res.status(400).json({ ok: false, message: 'Wi-Fi 이름(SSID)이 필요합니다.' });
       return;
     }
+    networkPresets.upsertWifiPreset(wifi);
     const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
     log(`[api] sync USB Quest Wi-Fi → '${wifi.ssid}' (serial=${serial ?? 'auto'})`);
     const result = await connectUsbDeviceWifi(wifi, serial);
     res.status(result.ok ? 200 : 400).json(result);
   }),
 );
+
+// ═══════════════════════════════════════════ 망(Wi-Fi/핫스팟) · 관제 PC 프리셋 API
+
+app.get('/api/presets', (_req, res) => {
+  res.json(networkPresets.snapshot(WS_PORT));
+});
+
+app.post('/api/presets/wifi', (req, res) => {
+  const wifi = parseWifiOptions(req.body);
+  if (!wifi) {
+    res.status(400).json({ ok: false, message: 'Wi-Fi 이름(SSID)을 입력해 주세요.' });
+    return;
+  }
+  const saved = networkPresets.upsertWifiPreset({
+    id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+    label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+    ...wifi,
+    isHotspot: typeof req.body?.isHotspot === 'boolean' ? req.body.isHotspot : undefined,
+  });
+  res.json({ ok: true, preset: saved, snapshot: networkPresets.snapshot(WS_PORT) });
+});
+
+app.delete('/api/presets/wifi/:id', (req, res) => {
+  const ok = networkPresets.deleteWifiPreset(req.params.id);
+  res.status(ok ? 200 : 404).json({ ok, snapshot: networkPresets.snapshot(WS_PORT) });
+});
+
+app.post(
+  '/api/presets/wifi/apply',
+  asyncRoute(async (req, res) => {
+    const mode = req.body?.mode === 'connect_now' ? 'connect_now' : 'save_only';
+    const selectedSerials = Array.isArray(req.body?.targets)
+      ? (req.body.targets as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : undefined;
+
+    const snap = networkPresets.snapshot(WS_PORT);
+    const wifiList: WifiSyncOptions[] = [];
+
+    if (Array.isArray(req.body?.presetIds) && req.body.presetIds.length > 0) {
+      for (const id of req.body.presetIds as unknown[]) {
+        if (typeof id !== 'string') continue;
+        const found = snap.wifiPresets.find((w) => w.id === id);
+        if (found) wifiList.push({ ssid: found.ssid, password: found.password, security: found.security });
+      }
+    } else if (req.body?.wifi) {
+      const direct = parseWifiOptions(req.body.wifi);
+      if (direct) {
+        networkPresets.upsertWifiPreset({
+          label: typeof req.body.wifi.label === 'string' ? req.body.wifi.label : undefined,
+          ...direct,
+        });
+        wifiList.push(direct);
+      }
+    } else if (mode === 'save_only') {
+      for (const w of snap.wifiPresets) {
+        wifiList.push({ ssid: w.ssid, password: w.password, security: w.security });
+      }
+    }
+
+    const summary = await applyWifiBatch({
+      wifiList,
+      mode,
+      devices: registry.list(),
+      selectedSerials,
+      serverHistoryUrls: snap.allKnownServerUrls,
+      log,
+    });
+    res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+  }),
+);
+
+app.post('/api/presets/pc', (req, res) => {
+  const urls = Array.isArray(req.body?.urls)
+    ? (req.body.urls as unknown[]).filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+    : typeof req.body?.url === 'string'
+      ? [req.body.url]
+      : [];
+  const saved = networkPresets.upsertPcPreset({
+    id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+    label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+    hostName: typeof req.body?.hostName === 'string' ? req.body.hostName : undefined,
+    urls,
+  });
+  if (!saved) {
+    res.status(400).json({ ok: false, message: '관제 PC 주소(예: 192.168.0.10 또는 ws://192.168.0.10:8080)를 입력해 주세요.' });
+    return;
+  }
+  res.json({ ok: true, preset: saved, snapshot: networkPresets.snapshot(WS_PORT) });
+});
+
+app.delete('/api/presets/pc/:id', (req, res) => {
+  const ok = networkPresets.deletePcPreset(req.params.id);
+  res.status(ok ? 200 : 400).json({ ok, snapshot: networkPresets.snapshot(WS_PORT) });
+});
+
+app.post(
+  '/api/presets/pc/sync',
+  asyncRoute(async (req, res) => {
+    const target =
+      Array.isArray(req.body?.targets) && req.body.targets.length > 0
+        ? (req.body.targets as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0)
+        : 'ALL';
+    const serverUrl = typeof req.body?.serverUrl === 'string' && req.body.serverUrl.trim() ? req.body.serverUrl.trim() : undefined;
+    const reconnect = req.body?.reconnect === true;
+    const serverHistory = networkPresets.getAllKnownServerUrls(WS_PORT);
+
+    const results = await router.dispatch({
+      target,
+      action: 'CONFIGURE_SERVER',
+      params: { serverUrl, serverHistory, reconnect },
+    });
+    const succeeded = results.filter((r) => r.success).length;
+    res.json({
+      ok: succeeded > 0,
+      total: results.length,
+      succeeded,
+      failed: results.length - succeeded,
+      results,
+      message: serverUrl
+        ? `관제 PC 전환/지정 (${succeeded}/${results.length}대 적용)`
+        : `관제 PC 목록(${serverHistory.length}개 주소) 기기 동기화 (${succeeded}/${results.length}대 적용)`,
+    });
+  }),
+);
+
+app.get('/api/presets/export', (_req, res) => {
+  res.setHeader('Content-Disposition', 'attachment; filename="xr-fleet-presets.json"');
+  res.json(networkPresets.exportBundle(WS_PORT));
+});
+
+app.post('/api/presets/import', (req, res) => {
+  const counts = networkPresets.importBundle(req.body);
+  res.json({
+    ok: true,
+    ...counts,
+    snapshot: networkPresets.snapshot(WS_PORT),
+    message: `Wi-Fi 프리셋 ${counts.wifiAdded}개 · 관제 PC ${counts.pcAdded}개를 가져왔습니다.`,
+  });
+});
 
 /**
  * POST /api/provision  { alias?: string, serial?: string, wifi?: { ssid, password?, security? } }
@@ -400,6 +598,9 @@ app.post(
     const alias = typeof req.body?.alias === 'string' ? req.body.alias : undefined;
     const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
     const wifi = parseWifiOptions(req.body?.wifi);
+    if (wifi) {
+      networkPresets.upsertWifiPreset(wifi);
+    }
     log(
       `[api] provision USB Quest (serial=${serial ?? 'auto'}, alias=${alias ?? 'auto'}, wifi=${wifi?.ssid ?? 'keep'})`,
     );
@@ -692,7 +893,7 @@ if (hasDashboardDist && WEB_PORT > 0 && WEB_PORT !== HTTP_PORT) {
   webServer.listen(WEB_PORT, () => log(`Web UI    :${WEB_PORT} (unified static)`));
 }
 
-wss.on('listening', () => log(`WebSocket :${WS_PORT} (agents) / :${WS_PORT}/dashboard`));
+wsHttpServer.listen(WS_PORT, () => log(`WebSocket :${WS_PORT} (agents + /questmdm-ping) / :${WS_PORT}/dashboard`));
 
 // 로컬 서브넷 UDP 서버 자동 탐색 응답기 (평시 트래픽 0B, 기기 재연결 3회 실패 시에만 1회 응답)
 let discoverySocket: dgram.Socket | null = null;
@@ -737,6 +938,7 @@ function shutdown(): void {
     /* ignore */
   }
   wss.close();
+  wsHttpServer.close();
   webServer?.close();
   server.close();
   setTimeout(() => process.exit(0), 500).unref();

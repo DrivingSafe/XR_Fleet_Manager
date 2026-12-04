@@ -226,3 +226,29 @@ test('OPEN_URL: Agent 성공 시 ADB 미사용, 구버전 Agent 실패 시 기�
   assert.match(fb.adbCalls[0].shell, /autojoin=1/);
   assert.match(fb.adbCalls[0].shell, /thisisunsafe/);
 });
+
+test('CONFIGURE_SERVER: Agent 성공 시 ADB 미사용, 구버전 Agent 실패 시 PROVISION 브로드캐스트 폴백', async () => {
+  const ok = setup('SUCCESS');
+  const [r1] = await ok.router.dispatch({
+    target: 'S1',
+    action: 'CONFIGURE_SERVER',
+    params: { serverHistory: ['ws://192.168.0.10:8080', 'ws://192.168.137.1:8080'] },
+  });
+  assert.equal(r1.route, 'AGENT');
+  assert.equal(r1.success, true);
+  assert.equal(ok.adbCalls.length, 0);
+
+  const fb = setup('UNSUPPORTED');
+  const [r2] = await fb.router.dispatch({
+    target: 'S1',
+    action: 'CONFIGURE_SERVER',
+    params: {
+      serverUrl: 'ws://192.168.137.1:8080',
+      serverHistory: ['ws://192.168.137.1:8080', 'ws://192.168.0.10:8080'],
+    },
+  });
+  assert.equal(r2.route, 'ADB');
+  assert.equal(r2.success, true);
+  assert.match(fb.adbCalls[0].shell, /com\.questmdm\.agent\.action\.PROVISION/);
+  assert.match(fb.adbCalls[0].shell, /serverHistory/);
+});

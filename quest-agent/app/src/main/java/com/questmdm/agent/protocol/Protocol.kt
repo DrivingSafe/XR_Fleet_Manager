@@ -36,6 +36,7 @@ object Protocol {
         const val SET_KEEP_AWAKE = "SET_KEEP_AWAKE"
         const val SET_ATTENTION = "SET_ATTENTION"
         const val CLOSE_POPUPS = "CLOSE_POPUPS"
+        const val CONFIGURE_SERVER = "CONFIGURE_SERVER"
         const val REBOOT_DEVICE = "REBOOT_DEVICE"
         const val SHUTDOWN_DEVICE = "SHUTDOWN_DEVICE"
     }

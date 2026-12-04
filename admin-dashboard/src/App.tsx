@@ -4,6 +4,7 @@ import ApkDeployModal from './components/ApkDeployModal';
 import BulkControlBar, { type WebXrAppInfo } from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
 import DeviceTile from './components/DeviceTile';
+import EnvPresetModal, { type PresetsSnapshot, type WifiPresetItem } from './components/EnvPresetModal';
 import type { FrameViewMode } from './components/FrameView';
 import GridControl from './components/GridControl';
 import GroupSection from './components/GroupSection';
@@ -141,6 +142,8 @@ export default function App() {
   const [inspectSerial, setInspectSerial] = useState<string | null>(null);
   const [showAddGuide, setShowAddGuide] = useState(false);
   const [showApkDeploy, setShowApkDeploy] = useState(false);
+  const [showEnvPresets, setShowEnvPresets] = useState(false);
+  const [savedWifiPresets, setSavedWifiPresets] = useState<WifiPresetItem[]>([]);
   const [newAlias, setNewAlias] = useState('');
   const [provisionSerial, setProvisionSerial] = useState('');
   const [provisioning, setProvisioning] = useState(false);
@@ -343,6 +346,14 @@ export default function App() {
       .then((res) => (res.ok ? (res.json() as Promise<{ apps?: WebXrAppInfo[] }>) : null))
       .then((data) => {
         if (Array.isArray(data?.apps)) setWebXrApps(data.apps);
+      })
+      .catch(() => {
+        /* ignore */
+      });
+    void fetch(`${API_URL}/api/presets`)
+      .then((res) => (res.ok ? (res.json() as Promise<PresetsSnapshot>) : null))
+      .then((data) => {
+        if (Array.isArray(data?.wifiPresets)) setSavedWifiPresets(data.wifiPresets);
       })
       .catch(() => {
         /* ignore */
@@ -603,17 +614,36 @@ export default function App() {
     };
   };
 
+  const refreshSavedPresets = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/presets`);
+      if (res.ok) {
+        const data = (await res.json()) as PresetsSnapshot;
+        setSavedWifiPresets(data.wifiPresets);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const openProvisionModal = () => {
     setProvisionRes(null);
     setShowAddGuide(true);
     void refreshAdb(true);
-    void loadHostWifi();
+    void loadHostWifi().then(() => refreshSavedPresets());
   };
 
   const openApkDeployModal = () => {
     setShowFocusControls(false);
     setShowApkDeploy(true);
     void refreshAdb(true);
+  };
+
+  const openEnvPresetsModal = () => {
+    setShowFocusControls(false);
+    setShowEnvPresets(true);
+    void refreshAdb(true);
+    void refreshSavedPresets();
   };
 
   const outdatedAgentCount = useMemo(
@@ -991,6 +1021,7 @@ export default function App() {
                     onFetchApps={handleFetchApps}
                     onSend={send}
                     onOpenApkDeploy={openApkDeployModal}
+                    onOpenEnvPresets={openEnvPresetsModal}
                   />
                 </div>
               </>
@@ -1039,6 +1070,14 @@ export default function App() {
                   title="USB 연결 및 무선 ADB 기기 전체에 APK를 병렬 설치하거나 Agent를 무선 업데이트합니다"
                 >
                   📦 APK 배포{outdatedAgentCount > 0 ? ` · Agent(${outdatedAgentCount})` : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={openEnvPresetsModal}
+                  className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-amber-300 ring-1 ring-slate-700 transition hover:bg-slate-700"
+                  title="기억된 Wi-Fi·핫스팟·관제 PC 목록에서 선택해 무선 일괄 전환하거나 기기에 미리 저장합니다"
+                >
+                  📡 망·PC 프리셋{savedWifiPresets.length > 0 ? ` (${savedWifiPresets.length})` : ''}
                 </button>
                 <div className="flex rounded-md bg-slate-950/70 p-0.5 ring-1 ring-slate-800">
                   {(['navy', 'light', 'dark'] as const).map((t) => (
@@ -1146,6 +1185,7 @@ export default function App() {
                 onFetchApps={handleFetchApps}
                 onSend={send}
                 onOpenApkDeploy={openApkDeployModal}
+                onOpenEnvPresets={openEnvPresetsModal}
               />
             )}
 
@@ -1400,6 +1440,24 @@ export default function App() {
         />
       )}
 
+      {showEnvPresets && (
+        <EnvPresetModal
+          apiUrl={API_URL}
+          connected={connected}
+          devices={devices}
+          selected={selected}
+          usbReadyCount={readyUsbDevices.length}
+          onApplied={() => {
+            void refreshAdb(true);
+            void refreshSavedPresets();
+          }}
+          onClose={() => {
+            setShowEnvPresets(false);
+            void refreshSavedPresets();
+          }}
+        />
+      )}
+
       {showAddGuide && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
@@ -1517,6 +1575,35 @@ export default function App() {
                 >
                   {hostWifiInfo.source === 'hotspot' ? '📡 ' : hostWifiInfo.ok ? '✓ ' : 'ℹ '}
                   {hostWifiInfo.message}
+                </div>
+              )}
+
+              {savedWifiPresets.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="font-semibold text-amber-300">기억된 망 선택:</span>
+                  {savedWifiPresets.map((w) => {
+                    const active = wifiSsid.trim() === w.ssid;
+                    return (
+                      <button
+                        key={w.id}
+                        type="button"
+                        onClick={() => {
+                          setWifiSsid(w.ssid);
+                          setWifiPassword(w.password);
+                          setWifiSecurity(w.security);
+                          setSyncWifiEnabled(true);
+                        }}
+                        className={`rounded-md px-2 py-0.5 font-medium ring-1 transition ${
+                          active
+                            ? 'bg-sky-500 text-slate-950 ring-sky-400'
+                            : 'bg-slate-900 text-slate-200 ring-slate-700 hover:border-sky-400 hover:text-sky-300'
+                        }`}
+                      >
+                        {w.isHotspot ? '📡 ' : '📶 '}
+                        {w.label}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 
