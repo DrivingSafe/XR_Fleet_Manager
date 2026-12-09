@@ -524,6 +524,29 @@ export interface CommandRequest {
   params?: CommandParams;
 }
 
+export type ProvisionProgressPhase =
+  | 'check'
+  | 'wifi'
+  | 'info'
+  | 'install'
+  | 'permissions'
+  | 'provision'
+  | 'verify'
+  | 'done'
+  | 'error';
+
+export interface ProvisionProgressEvent {
+  jobId: string;
+  serial?: string;
+  alias?: string;
+  stepIndex: number;
+  totalSteps: number;
+  percent: number;
+  phase: ProvisionProgressPhase;
+  message: string;
+  timestamp: number;
+}
+
 export type DashboardMessage =
   | { type: 'SNAPSHOT'; devices: DeviceSnapshot[] }
   | { type: 'DEVICE_UPDATE'; device: DeviceSnapshot }
@@ -536,7 +559,8 @@ export type DashboardMessage =
       mimeType?: 'image/jpeg' | 'image/png';
       data: string;
     }
-  | { type: 'COMMAND_RESULT'; action: CommandAction; results: DeviceCommandResult[] };
+  | { type: 'COMMAND_RESULT'; action: CommandAction; results: DeviceCommandResult[] }
+  | { type: 'PROVISION_PROGRESS'; progress: ProvisionProgressEvent };
 
 export function isCommandRequest(v: unknown): v is CommandRequest {
   if (!isObj(v) || !isCommandAction(v.action)) return false;

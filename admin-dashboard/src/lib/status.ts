@@ -80,7 +80,7 @@ export function scrcpyView(
   adbStatus: WirelessAdbStatus | null,
   wireless?: AdbWirelessDevice,
 ): { label: string; tone: Tone } {
-  if (adbStatus && !adbStatus.tools.scrcpy) return { label: 'scrcpy 미설치', tone: 'error' };
+  if (adbStatus && !adbStatus.tools.scrcpy) return { label: '—', tone: 'idle' };
   if (!wireless) return { label: '—', tone: 'idle' };
   if (wireless.previewRunning) return { label: 'scrcpy 실행 중', tone: 'info' };
   return { label: 'scrcpy 대기', tone: 'idle' };

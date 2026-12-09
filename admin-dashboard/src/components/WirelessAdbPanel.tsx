@@ -102,7 +102,16 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
         {status && (
           <div className="flex items-center gap-1.5">
             {toolBadge('ADB', status.tools.adb)}
-            {toolBadge('scrcpy', status.tools.scrcpy)}
+            {status.tools.scrcpy ? (
+              toolBadge('scrcpy', true)
+            ) : (
+              <span
+                className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] font-medium text-slate-400 ring-1 ring-inset ring-slate-700"
+                title="별도 창 미리보기용 선택 도구입니다. 대시보드 화면 모니터링은 scrcpy 없이도 정상 동작합니다."
+              >
+                scrcpy 선택(미설치)
+              </span>
+            )}
             {toolBadge('ffmpeg', status.tools.ffmpeg)}
           </div>
         )}

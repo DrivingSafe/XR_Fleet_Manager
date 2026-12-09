@@ -91,9 +91,13 @@ export class AdbBackupExecutor implements AdbExecutor {
   private readonly devicePort: number;
   private readonly timeoutMs: number;
   private readonly maxConcurrent: number;
+  private readonly maxScreencapConcurrent = 2;
 
   private active = 0;
-  private readonly waiters: Array<() => void> = [];
+  private activeScreencap = 0;
+  private readonly highWaiters: Array<() => void> = [];
+  private readonly lowWaiters: Array<() => void> = [];
+  private readonly screencapWaiters: Array<() => void> = [];
   private readonly perDeviceTail = new Map<string, Promise<unknown>>();
   private readonly mirrorConnected = new Set<string>();
   private readonly connectedIps = new Set<string>();
@@ -107,15 +111,23 @@ export class AdbBackupExecutor implements AdbExecutor {
     });
     this.devicePort = opts.devicePort ?? 5555;
     this.timeoutMs = opts.timeoutMs ?? 10_000;
-    this.maxConcurrent = opts.maxConcurrent ?? 5;
+    this.maxConcurrent = opts.maxConcurrent ?? 6;
   }
 
   run(target: { serial: string; ip: string }, shellCommand: string, opts: AdbRunOptions = {}): Promise<string> {
-    return this.enqueue(target.ip, () => this.execute(target.ip, shellCommand, opts.expectDisconnect === true));
+    return this.enqueue(
+      target.ip,
+      () => this.execute(target.ip, shellCommand, opts.expectDisconnect === true),
+      'high',
+    );
   }
 
   captureScreen(target: { serial: string; ip: string }): Promise<Buffer> {
-    return this.enqueue(target.ip, () => this.executeScreencap(target.ip));
+    return this.enqueue(
+      target.ip,
+      () => this.limitedScreencap(() => this.executeScreencap(target.ip)),
+      'low',
+    );
   }
 
   holdMirror(ip: string): void {
@@ -126,9 +138,9 @@ export class AdbBackupExecutor implements AdbExecutor {
     this.mirrorConnected.delete(ip);
   }
 
-  private enqueue<T>(ip: string, fn: () => Promise<T>): Promise<T> {
+  private enqueue<T>(ip: string, fn: () => Promise<T>, priority: 'high' | 'low'): Promise<T> {
     const prev = this.perDeviceTail.get(ip) ?? Promise.resolve();
-    const job = prev.catch(() => undefined).then(() => this.limited(fn));
+    const job = prev.catch(() => undefined).then(() => this.limited(fn, priority));
     const tail = job.catch(() => undefined);
     this.perDeviceTail.set(ip, tail);
     void tail.then(() => {
@@ -137,16 +149,33 @@ export class AdbBackupExecutor implements AdbExecutor {
     return job;
   }
 
-  private async limited<T>(fn: () => Promise<T>): Promise<T> {
+  private async limited<T>(fn: () => Promise<T>, priority: 'high' | 'low'): Promise<T> {
     if (this.active >= this.maxConcurrent) {
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
+      await new Promise<void>((resolve) => {
+        if (priority === 'high') this.highWaiters.push(resolve);
+        else this.lowWaiters.push(resolve);
+      });
     }
     this.active++;
     try {
       return await fn();
     } finally {
       this.active--;
-      this.waiters.shift()?.();
+      const next = this.highWaiters.shift() ?? this.lowWaiters.shift();
+      next?.();
+    }
+  }
+
+  private async limitedScreencap<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.activeScreencap >= this.maxScreencapConcurrent) {
+      await new Promise<void>((resolve) => this.screencapWaiters.push(resolve));
+    }
+    this.activeScreencap++;
+    try {
+      return await fn();
+    } finally {
+      this.activeScreencap--;
+      this.screencapWaiters.shift()?.();
     }
   }
 
@@ -164,6 +193,7 @@ export class AdbBackupExecutor implements AdbExecutor {
     });
 
     let failed = false;
+    let activeStream: { destroy?: () => void } | undefined;
     const work = (async () => {
       if (!this.connectedIps.has(ip)) {
         await this.client.connect(ip, this.devicePort);
@@ -180,6 +210,7 @@ export class AdbBackupExecutor implements AdbExecutor {
         this.connectedIps.add(ip);
         stream = await this.client.getDevice(deviceId).shell(shellCommand);
       }
+      activeStream = stream as unknown as { destroy?: () => void };
       stream.on?.('error', () => undefined);
       commandSent = true;
       if (expectDisconnect) {
@@ -206,6 +237,13 @@ export class AdbBackupExecutor implements AdbExecutor {
     } finally {
       clearTimeout(settleTimer);
       clearTimeout(timer);
+      if (failed) {
+        try {
+          activeStream?.destroy?.();
+        } catch {
+          /* ignore */
+        }
+      }
       // 무선 ADB 세션을 매번 끊으면 재연결 폭풍 및 scrcpy 강제 종료가 발생하므로,
       // 재부팅/전원종료 또는 오류 발생 시에만 세션을 정리한다.
       work.catch(() => undefined);
@@ -219,6 +257,8 @@ export class AdbBackupExecutor implements AdbExecutor {
   private async executeScreencap(ip: string): Promise<Buffer> {
     const deviceId = `${ip}:${this.devicePort}`;
     let timer: NodeJS.Timeout | undefined;
+    let activeStream: { destroy?: () => void } | undefined;
+    let failed = false;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => reject(new Error(`ADB screencap timeout after ${this.timeoutMs}ms (${deviceId})`)),
@@ -226,22 +266,44 @@ export class AdbBackupExecutor implements AdbExecutor {
       );
     });
     const work = (async () => {
-      if (!this.mirrorConnected.has(ip)) {
+      if (!this.mirrorConnected.has(ip) || !this.connectedIps.has(ip)) {
         await this.client.connect(ip, this.devicePort);
         this.mirrorConnected.add(ip);
+        this.connectedIps.add(ip);
       }
-      const stream = await this.client.getDevice(deviceId).screencap();
+      let stream: Awaited<ReturnType<ReturnType<typeof this.client.getDevice>['screencap']>>;
+      try {
+        stream = await this.client.getDevice(deviceId).screencap();
+      } catch {
+        this.mirrorConnected.delete(ip);
+        this.connectedIps.delete(ip);
+        await this.client.disconnect(ip, this.devicePort).catch(() => undefined);
+        await this.client.connect(ip, this.devicePort);
+        this.mirrorConnected.add(ip);
+        this.connectedIps.add(ip);
+        stream = await this.client.getDevice(deviceId).screencap();
+      }
+      activeStream = stream as unknown as { destroy?: () => void };
       stream.on?.('error', () => undefined);
       return await Adb.util.readAll(stream);
     })();
     try {
       return await Promise.race([work, timeout]);
     } catch (e) {
+      failed = true;
       this.mirrorConnected.delete(ip);
+      this.connectedIps.delete(ip);
       Promise.resolve(this.client.disconnect(ip, this.devicePort)).catch(() => undefined);
       throw e;
     } finally {
       clearTimeout(timer);
+      if (failed) {
+        try {
+          activeStream?.destroy?.();
+        } catch {
+          /* ignore */
+        }
+      }
       work.catch(() => undefined);
     }
   }

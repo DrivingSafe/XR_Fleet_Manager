@@ -1,8 +1,25 @@
-import { useEffect, useRef } from 'react';
-import type { DeviceSnapshot } from '@protocol';
+import { useEffect, useRef, useState } from 'react';
+import type { DeviceSnapshot, ProvisionProgressEvent, ProvisionProgressPhase } from '@protocol';
 import type { AdbUsbDevice } from '../hooks/useAdbStatus';
 import type { HostWifiInfo, ProvisionResult } from '../hooks/useQuestSocket';
 import type { WifiPresetItem } from './EnvPresetModal';
+
+export interface BatchProvisionProgress {
+  current: number;
+  total: number;
+  currentSerial: string;
+  completed: Array<{ serial: string; ok: boolean; label: string }>;
+}
+
+const STEP_META: Array<{ phase: ProvisionProgressPhase; label: string }> = [
+  { phase: 'check', label: 'USB확인' },
+  { phase: 'wifi', label: 'Wi-Fi' },
+  { phase: 'info', label: '네트워크' },
+  { phase: 'install', label: 'APK설치' },
+  { phase: 'permissions', label: '권한' },
+  { phase: 'provision', label: '서버주입' },
+  { phase: 'verify', label: '접속확인' },
+];
 
 interface Props {
   connected: boolean;
@@ -15,6 +32,9 @@ interface Props {
   onChangeAlias: (alias: string) => void;
   provisioning: boolean;
   provisionRes: ProvisionResult | null;
+  provisionProgress: ProvisionProgressEvent | null;
+  provisionStartedAt: number | null;
+  batchProgress: BatchProvisionProgress | null;
   syncWifiEnabled: boolean;
   onToggleSyncWifi: (enabled: boolean) => void;
   wifiSsid: string;
@@ -48,6 +68,9 @@ export default function UsbProvisionModal({
   onChangeAlias,
   provisioning,
   provisionRes,
+  provisionProgress,
+  provisionStartedAt,
+  batchProgress,
   syncWifiEnabled,
   onToggleSyncWifi,
   wifiSsid,
@@ -70,6 +93,18 @@ export default function UsbProvisionModal({
   onClose,
 }: Props) {
   const aliasInputRef = useRef<HTMLInputElement | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!provisioning || !provisionStartedAt) {
+      setElapsedSec(0);
+      return;
+    }
+    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - provisionStartedAt) / 1000)));
+    update();
+    const t = window.setInterval(update, 500);
+    return () => window.clearInterval(t);
+  }, [provisioning, provisionStartedAt]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -95,6 +130,21 @@ export default function UsbProvisionModal({
 
   const batchCount = actionableUsbDevices.length > 1 ? actionableUsbDevices.length : readyUsbDevices.length;
   const nextActionable = actionableUsbDevices.find((u) => u.serial !== (selectedUsb?.serial ?? provisionSerial));
+  const activeRunSerial = provisioning
+    ? batchProgress?.currentSerial || provisionProgress?.serial || selectedUsb?.serial
+    : undefined;
+  const batchCompletedMap = new Map((batchProgress?.completed ?? []).map((item) => [item.serial, item]));
+
+  const includeWifiStep =
+    provisionProgress?.totalSteps === 7 ||
+    provisionProgress?.phase === 'wifi' ||
+    (syncWifiEnabled && trimmedSsid.length > 0);
+  const visibleSteps = includeWifiStep ? STEP_META : STEP_META.filter((s) => s.phase !== 'wifi');
+  const currentPhaseIdx = provisionProgress
+    ? visibleSteps.findIndex((s) => s.phase === provisionProgress.phase)
+    : -1;
+  const progressPct = Math.max(4, Math.min(100, provisionProgress?.percent ?? 6));
+  const batchOkCount = (batchProgress?.completed ?? []).filter((c) => c.ok).length;
 
   return (
     <div
@@ -180,12 +230,22 @@ export default function UsbProvisionModal({
                   const ex = deviceMap.get(u.serial);
                   const isReady = u.state === 'device';
                   const isSelected = isReady && selectedUsb?.serial === u.serial;
+                  const isRunningThis = provisioning && activeRunSerial === u.serial;
+                  const batchDone = batchCompletedMap.get(u.serial);
 
                   let badgeText = '연결 완료';
                   let badgeClass = 'bg-emerald-400/15 text-emerald-300 ring-emerald-400/30';
                   let actionText = '재등록';
 
-                  if (!isReady) {
+                  if (isRunningThis) {
+                    badgeText = '진행 중…';
+                    badgeClass = 'bg-sky-500/25 text-sky-200 ring-sky-400/50 animate-pulse';
+                  } else if (batchDone) {
+                    badgeText = batchDone.ok ? '완료 ✓' : '실패 ✗';
+                    badgeClass = batchDone.ok
+                      ? 'bg-emerald-400/20 text-emerald-200 ring-emerald-400/40'
+                      : 'bg-rose-400/20 text-rose-200 ring-rose-400/40';
+                  } else if (!isReady) {
                     badgeText = u.state === 'unauthorized' ? '디버깅 승인 대기' : u.state;
                     badgeClass = 'bg-amber-400/15 text-amber-300 ring-amber-400/30';
                   } else if (!ex) {
@@ -461,8 +521,65 @@ export default function UsbProvisionModal({
               </div>
 
               {provisioning && (
-                <div className="text-xs font-normal text-sky-300">
-                  Agent 설치 · 필수 권한 부여 · 관제 서버 주소 주입 · 접속 확인을 자동으로 수행 중입니다 (약 5~15초)…
+                <div className="flex flex-col gap-2.5 rounded-lg bg-slate-900/90 p-3 ring-1 ring-sky-400/40">
+                  {batchProgress && (
+                    <div className="flex items-center justify-between text-xs font-medium text-emerald-300">
+                      <span>
+                        일괄 진행: {batchProgress.current} / {batchProgress.total}대 (현재 {batchProgress.currentSerial})
+                      </span>
+                      <span className="tabular-nums text-slate-300">성공 {batchOkCount}대</span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
+                      <span className="truncate font-medium text-sky-200">
+                        {provisionProgress?.message ?? '요청 전송 및 USB 기기 응답 대기 중…'}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2 tabular-nums text-slate-300">
+                      {provisionProgress && (
+                        <span>
+                          단계 {provisionProgress.stepIndex}/{provisionProgress.totalSteps}
+                        </span>
+                      )}
+                      <span className="font-medium text-sky-300">{progressPct}%</span>
+                      <span className="text-slate-400">경과 {elapsedSec}초</span>
+                    </div>
+                  </div>
+
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-sky-400 transition-all duration-300"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {visibleSteps.map((st, idx) => {
+                      const isDone =
+                        provisionProgress?.phase === 'done' ||
+                        (currentPhaseIdx !== -1 && idx < currentPhaseIdx);
+                      const isCurrent =
+                        provisionProgress?.phase !== 'done' &&
+                        (currentPhaseIdx === idx || (currentPhaseIdx === -1 && idx === 0));
+                      return (
+                        <span
+                          key={st.phase}
+                          className={`rounded px-2 py-0.5 font-medium ring-1 ring-inset transition ${
+                            isDone
+                              ? 'bg-emerald-400/15 text-emerald-300 ring-emerald-400/35'
+                              : isCurrent
+                                ? 'bg-sky-500/25 text-sky-200 ring-sky-400/50'
+                                : 'bg-slate-950 text-slate-500 ring-slate-800'
+                          }`}
+                        >
+                          {isDone ? `✓ ${st.label}` : st.label}
+                        </span>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 

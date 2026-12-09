@@ -84,8 +84,60 @@ export class WirelessAdbManager {
   private cachedStatus: WirelessAdbStatus | null = null;
   private cachedStatusAt = 0;
   private statusInFlight: Promise<WirelessAdbStatus> | null = null;
+  private readonly pausedSerials = new Map<string, number>();
+  private globalPauseCount = 0;
+  private readonly ipConnectAttemptAt = new Map<string, number>();
 
   constructor(private readonly log: (msg: string) => void = () => undefined) {}
+
+  pauseUsb(serial?: string): () => void {
+    let released = false;
+    if (serial) {
+      this.pausedSerials.set(serial, (this.pausedSerials.get(serial) ?? 0) + 1);
+    } else {
+      this.globalPauseCount += 1;
+    }
+    return () => {
+      if (released) return;
+      released = true;
+      if (serial) {
+        const cur = this.pausedSerials.get(serial) ?? 0;
+        if (cur <= 1) this.pausedSerials.delete(serial);
+        else this.pausedSerials.set(serial, cur - 1);
+      } else {
+        this.globalPauseCount = Math.max(0, this.globalPauseCount - 1);
+      }
+    };
+  }
+
+  markAutoDone(serial: string): void {
+    this.autoDone.add(serial);
+    this.autoRetryAfter.delete(serial);
+  }
+
+  /**
+   * 이미 tcpip 5555가 열려 있는 기기 IP에 대해 조용히 무선 ADB 연결을 재수립한다 (30초 쿨다운).
+   */
+  async tryConnectIp(ip: string): Promise<boolean> {
+    if (!ip || ip === '0.0.0.0' || ip.startsWith('127.') || this.globalPauseCount > 0) return false;
+    if (this.cachedStatus?.wirelessDevices.some((w) => w.ip === ip && w.state === 'device')) {
+      return true;
+    }
+    const now = Date.now();
+    const prevAttempt = this.ipConnectAttemptAt.get(ip) ?? 0;
+    if (now - prevAttempt < 30_000) return false;
+    this.ipConnectAttemptAt.set(ip, now);
+    try {
+      const out = await this.runAdb(['connect', `${ip}:5555`], 4_000);
+      if (/connected to/i.test(out)) {
+        this.cachedStatus = null;
+        return true;
+      }
+    } catch {
+      /* ignore unreachable wireless ADB */
+    }
+    return false;
+  }
 
   startAutoWireless(intervalMs = 8_000): void {
     if (this.autoTimer) return;
@@ -99,7 +151,7 @@ export class WirelessAdbManager {
   }
 
   private async autoTick(): Promise<void> {
-    if (this.autoBusy) return;
+    if (this.autoBusy || this.globalPauseCount > 0) return;
     this.autoBusy = true;
     try {
       const st = await this.getStatus();
@@ -109,6 +161,8 @@ export class WirelessAdbManager {
       }
       const now = Date.now();
       for (const d of st.usbDevices) {
+        if (this.globalPauseCount > 0) break;
+        if ((this.pausedSerials.get(d.serial) ?? 0) > 0) continue;
         if (d.state !== 'device' || this.autoDone.has(d.serial)) continue;
         const retryAt = this.autoRetryAfter.get(d.serial) ?? 0;
         if (now < retryAt) continue;

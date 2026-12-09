@@ -4,10 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { DeviceProfileRegistry } from '../devices/profiles';
+import type { ProvisionProgressEvent, ProvisionProgressPhase } from '../types/protocol';
 import { resolveAdbBin } from './AdbBackupExecutor';
 import type { WifiSecurity } from './HostWifi';
 
 const execFileAsync = promisify(execFile);
+
+export type ProvisionProgressCallback = (ev: Omit<ProvisionProgressEvent, 'jobId' | 'timestamp'>) => void;
 
 export const AGENT_PKG = 'com.questmdm.agent';
 
@@ -97,7 +100,13 @@ async function readDeviceWifiIp(adb: string, serial: string): Promise<string | u
   try {
     const out = await runAdb(adb, ['-s', serial, 'shell', 'ip', '-4', 'addr', 'show', 'wlan0'], 5_000);
     const m = out.match(/inet\s+(\d+\.\d+\.\d+\.\d+)/);
-    return m?.[1];
+    if (m?.[1]) return m[1];
+  } catch {
+    /* fallback to ip route */
+  }
+  try {
+    const routeOut = await runAdb(adb, ['-s', serial, 'shell', 'ip', 'route'], 5_000);
+    return routeOut.match(/src\s+(\d+\.\d+\.\d+\.\d+)/)?.[1];
   } catch {
     return undefined;
   }
@@ -143,16 +152,31 @@ export async function grantAgentPermissions(adb: string, adbTarget: string): Pro
 export async function connectUsbDeviceWifi(
   wifi: WifiSyncOptions,
   requestedSerial?: string,
+  onProgress?: ProvisionProgressCallback,
 ): Promise<{ ok: boolean; serial?: string; deviceWifiIp?: string; message: string }> {
   const ssid = wifi.ssid.trim();
   if (!ssid) return { ok: false, message: 'Wi-Fi 이름(SSID)을 입력해 주세요.' };
+
+  const emit = (
+    stepIndex: number,
+    percent: number,
+    phase: ProvisionProgressPhase,
+    message: string,
+    serial?: string,
+  ) => {
+    onProgress?.({ serial, stepIndex, totalSteps: 3, percent, phase, message });
+  };
+
+  emit(1, 10, 'wifi', 'USB 연결 기기 및 ADB 상태 확인 중…', requestedSerial);
 
   const adb = resolveAdbBin() ?? 'adb';
   let devicesOut: string;
   try {
     devicesOut = await runAdb(adb, ['devices'], 10_000);
   } catch (e) {
-    return { ok: false, message: `adb 실행 실패: ${e instanceof Error ? e.message : String(e)}` };
+    const msg = `adb 실행 실패: ${e instanceof Error ? e.message : String(e)}`;
+    emit(3, 100, 'error', msg, requestedSerial);
+    return { ok: false, message: msg };
   }
 
   const readySerials = devicesOut
@@ -163,7 +187,9 @@ export async function connectUsbDeviceWifi(
     .map((l) => l.split(/\s+/)[0]);
 
   if (readySerials.length === 0) {
-    return { ok: false, message: 'USB로 연결되어 디버깅이 허용된 기기가 없습니다.' };
+    const msg = 'USB로 연결되어 디버깅이 허용된 기기가 없습니다.';
+    emit(3, 100, 'error', msg, requestedSerial);
+    return { ok: false, message: msg };
   }
 
   const serial = requestedSerial && readySerials.includes(requestedSerial) ? requestedSerial : readySerials[0];
@@ -171,6 +197,7 @@ export async function connectUsbDeviceWifi(
   const sec: WifiSecurity = !pass ? 'open' : wifi.security ?? 'wpa2';
 
   try {
+    emit(1, 20, 'wifi', `Wi-Fi '${ssid}' 연결 명령 전송 중…`, serial);
     await runAdb(adb, ['-s', serial, 'shell', 'svc', 'wifi', 'enable'], 5_000).catch(() => '');
     await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'set-wifi-enabled', 'enabled'], 5_000).catch(() => '');
     // 인터넷 없는 폐쇄망 공유기 연결 시 OS가 Wi-Fi 라우팅을 보류하거나 자동 이탈하지 않도록 설정
@@ -189,38 +216,49 @@ export async function connectUsbDeviceWifi(
     // 새 Wi-Fi IP 할당까지 최대 12초 대기 (중간에 미할당이고 WPA2였으면 6초 시점에 WPA3 도 1회 보조 시도)
     let fallbackTried = false;
     for (let i = 0; i < 16; i++) {
+      const secElapsed = Math.round(((i + 1) * 750) / 1000);
+      const pct = Math.min(90, 25 + Math.round(((i + 1) / 16) * 65));
+      emit(2, pct, 'wifi', `Wi-Fi '${ssid}' 연결 및 IP 할당 대기 중… (${secElapsed}초/12초)`, serial);
       await new Promise((r) => setTimeout(r, 750));
       const statusOut = await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'status'], 5_000).catch(() => '');
       const ip = await readDeviceWifiIp(adb, serial);
       const connectedToTarget = statusOut.includes(`"${ssid}"`) || statusOut.includes(ssid);
       if (ip && (connectedToTarget || i >= 4)) {
+        const msg = `HMD(${serial}) Wi-Fi가 '${ssid}' (${ip})에 연결되었습니다.`;
+        emit(3, 100, 'done', msg, serial);
         return {
           ok: true,
           serial,
           deviceWifiIp: ip,
-          message: `HMD(${serial}) Wi-Fi가 '${ssid}' (${ip})에 연결되었습니다.`,
+          message: msg,
         };
       }
       if (!fallbackTried && i === 7 && sec === 'wpa2' && pass) {
         fallbackTried = true;
+        emit(2, pct, 'wifi', `Wi-Fi '${ssid}' WPA3 방식으로 재시도 중… (${secElapsed}초/12초)`, serial);
         await runAdb(adb, ['-s', serial, 'shell', buildConnectCmd('wpa3')], 8_000).catch(() => '');
       }
     }
 
     const lastIp = await readDeviceWifiIp(adb, serial);
+    const ok = Boolean(lastIp);
+    const msg = lastIp
+      ? `Wi-Fi 연결 명령을 전송했습니다 (현재 IP: ${lastIp}). SSID '${ssid}' 비밀번호가 맞는지 확인해 주세요.`
+      : `'${ssid}' 연결 후 아직 IP를 받지 못했습니다. SSID/비밀번호 및 신호 범위를 확인해 주세요.`;
+    emit(3, 100, ok ? 'done' : 'error', msg, serial);
     return {
-      ok: Boolean(lastIp),
+      ok,
       serial,
       deviceWifiIp: lastIp,
-      message: lastIp
-        ? `Wi-Fi 연결 명령을 전송했습니다 (현재 IP: ${lastIp}). SSID '${ssid}' 비밀번호가 맞는지 확인해 주세요.`
-        : `'${ssid}' 연결 후 아직 IP를 받지 못했습니다. SSID/비밀번호 및 신호 범위를 확인해 주세요.`,
+      message: msg,
     };
   } catch (e) {
+    const msg = `Wi-Fi 변경 중 오류: ${e instanceof Error ? e.message : String(e)}`;
+    emit(3, 100, 'error', msg, serial);
     return {
       ok: false,
       serial,
-      message: `Wi-Fi 변경 중 오류: ${e instanceof Error ? e.message : String(e)}`,
+      message: msg,
     };
   }
 }
@@ -257,21 +295,45 @@ export async function provisionUsbQuest(
   profiles?: DeviceProfileRegistry,
   requestedSerial?: string,
   wifi?: WifiSyncOptions,
+  onProgress?: ProvisionProgressCallback,
 ): Promise<ProvisionResult> {
+  const hasWifi = Boolean(wifi?.ssid?.trim());
+  const totalSteps = hasWifi ? 7 : 6;
+  const emit = (
+    stepIndex: number,
+    percent: number,
+    phase: ProvisionProgressPhase,
+    message: string,
+    extra: { serial?: string; alias?: string } = {},
+  ) => {
+    onProgress?.({
+      serial: extra.serial,
+      alias: extra.alias,
+      stepIndex,
+      totalSteps,
+      percent,
+      phase,
+      message,
+    });
+  };
+
+  emit(1, 8, 'check', 'USB 기기 및 Agent APK 확인 중…', { serial: requestedSerial });
+
   const adb = resolveAdbBin() ?? 'adb';
   const apk = resolveAgentApk();
   if (!apk) {
-    return {
-      ok: false,
-      message: 'Agent APK를 찾을 수 없습니다 (quest-agent 빌드 또는 prebuilt/quest-agent-debug.apk 필요).',
-    };
+    const msg = 'Agent APK를 찾을 수 없습니다 (quest-agent 빌드 또는 prebuilt/quest-agent-debug.apk 필요).';
+    emit(totalSteps, 100, 'error', msg, { serial: requestedSerial });
+    return { ok: false, message: msg };
   }
 
   let devicesOut: string;
   try {
     devicesOut = await runAdb(adb, ['devices'], 10_000);
   } catch (e) {
-    return { ok: false, message: `adb 실행 실패: ${e instanceof Error ? e.message : String(e)}` };
+    const msg = `adb 실행 실패: ${e instanceof Error ? e.message : String(e)}`;
+    emit(totalSteps, 100, 'error', msg, { serial: requestedSerial });
+    return { ok: false, message: msg };
   }
 
   const lines = devicesOut
@@ -285,18 +347,15 @@ export async function provisionUsbQuest(
     const unauth = lines.find((l) => /\sunauthorized$/.test(l));
     if (unauth) {
       const unauthSerial = unauth.split(/\s+/)[0];
-      return {
-        ok: false,
-        serial: unauthSerial,
-        message:
-          '헤드셋이 USB로 연결되었으나 디버깅 권한이 아직 허용되지 않았습니다. 헤드셋을 착용하고 "USB 디버깅 허용 → 항상 허용"을 누른 뒤 다시 등록을 눌러주세요.',
-      };
+      const msg =
+        '헤드셋이 USB로 연결되었으나 디버깅 권한이 아직 허용되지 않았습니다. 헤드셋을 착용하고 "USB 디버깅 허용 → 항상 허용"을 누른 뒤 다시 등록을 눌러주세요.';
+      emit(totalSteps, 100, 'error', msg, { serial: unauthSerial });
+      return { ok: false, serial: unauthSerial, message: msg };
     }
-    return {
-      ok: false,
-      message:
-        'USB로 연결된 기기가 감지되지 않습니다. ① 데이터 전송용 USB 케이블 연결 여부 ② 기기 전원 켜짐 여부를 확인해 주세요.',
-    };
+    const msg =
+      'USB로 연결된 기기가 감지되지 않습니다. ① 데이터 전송용 USB 케이블 연결 여부 ② 기기 전원 켜짐 여부를 확인해 주세요.';
+    emit(totalSteps, 100, 'error', msg, { serial: requestedSerial });
+    return { ok: false, message: msg };
   }
 
   const serial =
@@ -304,9 +363,16 @@ export async function provisionUsbQuest(
     readySerials.find((s) => !isAgentConnected(s)) ??
     readySerials[0];
 
+  let step = 1;
   let wifiSynced = false;
-  if (wifi?.ssid?.trim()) {
-    const wifiRes = await connectUsbDeviceWifi(wifi, serial);
+  if (hasWifi && wifi) {
+    step++;
+    emit(step, 15, 'wifi', `Wi-Fi '${wifi.ssid.trim()}' 연결 및 IP 대기 중…`, { serial });
+    const wifiRes = await connectUsbDeviceWifi(wifi, serial, (wEv) => {
+      if (wEv.phase === 'done' || wEv.phase === 'error') return;
+      const mappedPct = 15 + Math.round((Math.max(10, Math.min(90, wEv.percent)) / 100) * 17);
+      emit(step, mappedPct, 'wifi', wEv.message, { serial });
+    });
     wifiSynced = wifiRes.ok;
   } else {
     // Wi-Fi 변경 옵션이 없어도 폐쇄망 공유기 팝업 방지 설정은 기본 적용
@@ -315,10 +381,15 @@ export async function provisionUsbQuest(
     );
   }
 
+  step++;
+  emit(step, 38, 'info', '기기 정보 확인 및 관제 PC IP 매칭 중…', { serial });
+
   const deviceWifiIp = await readDeviceWifiIp(adb, serial);
   const ip = pickMatchingLanIp(deviceWifiIp);
   if (!ip) {
-    return { ok: false, serial, message: '관제 PC의 Wi-Fi/LAN IP 주소를 찾을 수 없습니다. 네트워크 연결을 확인해 주세요.' };
+    const msg = '관제 PC의 Wi-Fi/LAN IP 주소를 찾을 수 없습니다. 네트워크 연결을 확인해 주세요.';
+    emit(totalSteps, 100, 'error', msg, { serial });
+    return { ok: false, serial, message: msg };
   }
   const serverUrl = `ws://${ip}:${wsPort}`;
 
@@ -333,12 +404,15 @@ export async function provisionUsbQuest(
   const alias = requestedAlias?.trim() || existingAlias || `${prefix}-${serial.slice(-4)}`;
 
   try {
+    step++;
+    emit(step, 48, 'install', `'${alias}' Agent APK 설치 중… (약 5~10초)`, { serial, alias });
     try {
       await runAdb(adb, ['-s', serial, 'install', '-r', '-g', apk], 60_000);
     } catch (installErr) {
       const msg = installErr instanceof Error ? installErr.message : String(installErr);
       if (/INSTALL_FAILED_UPDATE_INCOMPATIBLE| signatures do not match/i.test(msg)) {
         // 이전 다른 PC 빌드 서명과 충돌하는 경우 기존 앱 제거 후 재설치
+        emit(step, 58, 'install', '서명 충돌 감지 — 기존 Agent 제거 후 재설치 중…', { serial, alias });
         await runAdb(adb, ['-s', serial, 'uninstall', AGENT_PKG], 15_000).catch(() => '');
         await runAdb(adb, ['-s', serial, 'install', '-r', '-g', apk], 60_000);
       } else {
@@ -346,6 +420,11 @@ export async function provisionUsbQuest(
       }
     }
 
+    step++;
+    emit(step, 72, 'permissions', '필수 권한(화면 캡처·오버레이·절전 예외) 및 폐쇄망 Wi-Fi 설정 적용 중…', {
+      serial,
+      alias,
+    });
     await grantAgentPermissions(adb, serial);
     await runAdb(
       adb,
@@ -358,6 +437,11 @@ export async function provisionUsbQuest(
       5_000,
     ).catch(() => '');
 
+    step++;
+    emit(step, 82, 'provision', `관제 서버 주소(${serverUrl}) 주입 및 무선 ADB(5555) 활성화 중…`, {
+      serial,
+      alias,
+    });
     // 1) shared_prefs 직접 기록 (구버전 APK 폴백 겸용)
     const prefsXml =
       `<?xml version='1.0' encoding='utf-8' standalone='yes' ?>` +
@@ -416,22 +500,35 @@ export async function provisionUsbQuest(
       serial,
     ]).catch(() => '');
 
-    await runAdb(adb, ['-s', serial, 'tcpip', '5555']).catch(() => '');
+    const curTcpPort = await runAdb(adb, ['-s', serial, 'shell', 'getprop', 'service.adb.tcp.port'], 5_000).catch(() => '');
+    if (curTcpPort.trim() !== '5555') {
+      await runAdb(adb, ['-s', serial, 'tcpip', '5555'], 10_000).catch(() => '');
+    }
+    if (deviceWifiIp) {
+      await runAdb(adb, ['connect', `${deviceWifiIp}:5555`], 6_000).catch(() => '');
+    }
   } catch (e) {
+    const msg = `등록 중 오류 발생: ${e instanceof Error ? e.message : String(e)}`;
+    emit(totalSteps, 100, 'error', msg, { serial, alias });
     return {
       ok: false,
       serial,
       alias,
       serverUrl,
       deviceWifiIp,
-      message: `등록 중 오류 발생: ${e instanceof Error ? e.message : String(e)}`,
+      message: msg,
     };
   }
+
+  step++;
+  emit(step, 86, 'verify', '관제 서버 실시간 접속 확인 중…', { serial, alias });
 
   // 재설치·재연결 직후 기존 소켓이 닫힐 시간을 1초 확보한 뒤 최대 7초 검증
   await new Promise((r) => setTimeout(r, 1000));
   for (let i = 0; i < 14; i++) {
     if (isAgentConnected(serial)) {
+      const msg = `'${alias}' (${serial})${wifiSynced ? ` · Wi-Fi(${wifi?.ssid.trim()}) 동기화` : ''} 등록 및 관제 서버 연결이 완료되었습니다! 이제 USB 케이블을 뽑으셔도 됩니다.`;
+      emit(totalSteps, 100, 'done', msg, { serial, alias });
       return {
         ok: true,
         serial,
@@ -439,41 +536,29 @@ export async function provisionUsbQuest(
         serverUrl,
         deviceWifiIp,
         wifiSynced,
-        message: `'${alias}' (${serial})${wifiSynced ? ` · Wi-Fi(${wifi?.ssid.trim()}) 동기화` : ''} 등록 및 관제 서버 연결이 완료되었습니다! 이제 USB 케이블을 뽑으셔도 됩니다.`,
+        message: msg,
       };
     }
+    const verifyPct = Math.min(98, 86 + Math.round(((i + 1) / 14) * 12));
+    emit(step, verifyPct, 'verify', `관제 서버 실시간 접속 확인 중… (${i + 1}/14)`, { serial, alias });
     await new Promise((r) => setTimeout(r, 500));
   }
 
   if (!deviceWifiIp) {
-    return {
-      ok: false,
-      serial,
-      alias,
-      serverUrl,
-      message: `APK 및 권한 설정은 완료되었으나 헤드셋의 Wi-Fi가 연결되어 있지 않습니다. 헤드셋에서 관제 PC(${ip})와 같은 Wi-Fi에 연결하면 자동으로 대시보드에 표시됩니다.`,
-    };
+    const msg = `APK 및 권한 설정은 완료되었으나 헤드셋의 Wi-Fi가 연결되어 있지 않습니다. 헤드셋에서 관제 PC(${ip})와 같은 Wi-Fi에 연결하면 자동으로 대시보드에 표시됩니다.`;
+    emit(totalSteps, 100, 'error', msg, { serial, alias });
+    return { ok: false, serial, alias, serverUrl, message: msg };
   }
 
   const devPrefix = deviceWifiIp.split('.').slice(0, 3).join('.');
   const pcPrefix = ip.split('.').slice(0, 3).join('.');
   if (devPrefix !== pcPrefix) {
-    return {
-      ok: false,
-      serial,
-      alias,
-      serverUrl,
-      deviceWifiIp,
-      message: `설정은 완료되었으나 기기 Wi-Fi(${deviceWifiIp})가 관제 PC(${ip})와 다른 네트워크에 연결되어 있습니다. 헤드셋 Wi-Fi를 PC와 같은 공유기/망으로 변경해 주세요.`,
-    };
+    const msg = `설정은 완료되었으나 기기 Wi-Fi(${deviceWifiIp})가 관제 PC(${ip})와 다른 네트워크에 연결되어 있습니다. 헤드셋 Wi-Fi를 PC와 같은 공유기/망으로 변경해 주세요.`;
+    emit(totalSteps, 100, 'error', msg, { serial, alias });
+    return { ok: false, serial, alias, serverUrl, deviceWifiIp, message: msg };
   }
 
-  return {
-    ok: false,
-    serial,
-    alias,
-    serverUrl,
-    deviceWifiIp,
-    message: `설정은 완료되었으나 '${alias}' (기기 Wi-Fi: ${deviceWifiIp})가 관제 서버(${serverUrl})에 아직 접속하지 못했습니다. ① PC와 기기가 같은 Wi-Fi인지 ② Windows 방화벽에서 포트 ${wsPort}이 차단되지 않았는지 확인해 주세요.`,
-  };
+  const msg = `설정은 완료되었으나 '${alias}' (기기 Wi-Fi: ${deviceWifiIp})가 관제 서버(${serverUrl})에 아직 접속하지 못했습니다. ① PC와 기기가 같은 Wi-Fi인지 ② Windows 방화벽에서 포트 ${wsPort}이 차단되지 않았는지 확인해 주세요.`;
+  emit(totalSteps, 100, 'error', msg, { serial, alias });
+  return { ok: false, serial, alias, serverUrl, deviceWifiIp, message: msg };
 }

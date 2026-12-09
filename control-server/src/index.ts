@@ -18,7 +18,13 @@ import { WirelessAdbManager } from './adb/WirelessAdbManager';
 import { CommandRouter } from './core/CommandRouter';
 import { DeviceRegistry } from './core/DeviceRegistry';
 import { DeviceProfileRegistry } from './devices/profiles';
-import { isCommandRequest, parseAgentMessage, type DashboardMessage } from './types/protocol';
+import {
+  isCommandRequest,
+  parseAgentMessage,
+  type CommandParams,
+  type DashboardMessage,
+  type DeviceSnapshot,
+} from './types/protocol';
 
 const WS_PORT = Number(process.env.WS_PORT ?? 8080);
 const HTTP_PORT = Number(process.env.HTTP_PORT ?? 3000);
@@ -96,12 +102,24 @@ function parseBinaryFrameSerial(buf: Buffer): string | null {
   return buf.toString('utf8', BINARY_HEADER_FIXED_BYTES, BINARY_HEADER_FIXED_BYTES + serialLen);
 }
 
+const FRAME_BACKPRESSURE_BYTES = 512 * 1024;
+const FRAME_MIN_INTERVAL_MS = 30;
+const lastForwardedAt = new Map<string, number>();
+const lastFrameAtBySerial = new Map<string, number>();
+const mirrorRetryState = new Map<string, { attempts: number; lastRetryAt: number }>();
+
+let desiredGridMirror: { enabled: true; params: CommandParams; enabledAt: number } | null = null;
+let inspectActiveSerial: string | null = null;
+
 const adbMirror = new AdbMirrorManager(
   adb,
   (f) => {
     if (dashboards.size === 0) return;
+    lastFrameAtBySerial.set(f.serial, Date.now());
+    mirrorRetryState.delete(f.serial);
     pushBinaryFrameToDashboards(
       encodeBinaryFrame(f.serial, f.timestamp, f.width, f.height, f.mimeType, f.data, f.singleEye === true),
+      f.serial,
     );
   },
   log,
@@ -132,8 +150,6 @@ const wss = new WebSocketServer({ server: wsHttpServer, perMessageDeflate: false
 const dashboards = new Set<WebSocket>();
 const alive = new WeakMap<WebSocket, boolean>();
 
-const FRAME_BACKPRESSURE_BYTES = 256 * 1024;
-
 function pushToDashboards(msg: DashboardMessage): void {
   const text = JSON.stringify(msg);
   for (const ws of dashboards) {
@@ -147,7 +163,13 @@ function pushToDashboards(msg: DashboardMessage): void {
   }
 }
 
-function pushBinaryFrameToDashboards(packet: Buffer): void {
+function pushBinaryFrameToDashboards(packet: Buffer, serial?: string): void {
+  if (serial && inspectActiveSerial !== serial) {
+    const now = Date.now();
+    const prev = lastForwardedAt.get(serial) ?? 0;
+    if (now - prev < FRAME_MIN_INTERVAL_MS) return;
+    lastForwardedAt.set(serial, now);
+  }
   for (const ws of dashboards) {
     if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < FRAME_BACKPRESSURE_BYTES) {
       try {
@@ -156,6 +178,28 @@ function pushBinaryFrameToDashboards(packet: Buffer): void {
         /* ignore closing socket */
       }
     }
+  }
+}
+
+async function startMirrorForSingleDevice(device: DeviceSnapshot, params: CommandParams): Promise<void> {
+  const mirrorParams: CommandParams = { ...params, enabled: true, stereo: false };
+  const results = await router.dispatch({
+    target: device.serial,
+    action: 'SET_MIRROR',
+    params: mirrorParams,
+  });
+  const agentOk = results.some((r) => r.route === 'AGENT' && r.success);
+  if (agentOk) {
+    adbMirror.stop(device.serial);
+    return;
+  }
+  if (profiles.get(device.deviceType).capabilities.mirror) {
+    adbMirror.syncDevices([device], true, {
+      fps: mirrorParams.fps,
+      width: mirrorParams.width,
+      height: mirrorParams.height,
+      quality: mirrorParams.quality,
+    });
   }
 }
 
@@ -175,7 +219,7 @@ registry.onUpdate((device, shouldBroadcast) => {
         .run(target, 'setprop debug.oculus.guardian_pause 1')
         .then(() => log(`[guardian] auto-disabled on ${device.alias} (${device.ip})`))
         .catch(() => {});
-    }, 1_500).unref();
+    }, 1_500 + Math.floor(Math.random() * 2_000)).unref();
   }
 
   // 온라인 전환 시 관제 서버에 등록된 다중 관제 PC 주소 목록을 기기 Agent 에 자동 동기화
@@ -190,8 +234,27 @@ registry.onUpdate((device, shouldBroadcast) => {
             params: { serverHistory: knownUrls },
           })
           .catch(() => {});
-      }, 1_200).unref();
+      }, 1_200 + Math.floor(Math.random() * 1_500)).unref();
     }
+  }
+
+  // 온라인 전환 시 무선 ADB 연결 자동 재수립 (이미 tcpip 5555가 열린 기기 즉시 연결)
+  if (!wasOnline && isOnline && device.ip && device.ip !== '0.0.0.0') {
+    const devIp = device.ip;
+    setTimeout(() => {
+      void wirelessAdb.tryConnectIp(devIp);
+    }, 1_000 + Math.floor(Math.random() * 2_000)).unref();
+  }
+
+  // 모니터링이 켜진 상태에서 새로 연결되거나 재연결된 기기의 화면 미러링을 자동 시작
+  if (!wasOnline && isOnline && desiredGridMirror?.enabled && dashboards.size > 0 && !inspectActiveSerial) {
+    const mirrorSnapshot = desiredGridMirror.params;
+    setTimeout(() => {
+      if (!desiredGridMirror?.enabled || dashboards.size === 0 || inspectActiveSerial) return;
+      const latest = registry.get(device.serial);
+      if (!latest || latest.status !== 'ONLINE') return;
+      void startMirrorForSingleDevice(latest, mirrorSnapshot);
+    }, 1_200 + Math.floor(Math.random() * 1_400)).unref();
   }
 
   adbMirror.onDeviceUpdate(device);
@@ -224,6 +287,9 @@ wss.on('connection', (ws, req) => {
         dashboardStopTimer = setTimeout(() => {
           dashboardStopTimer = null;
           if (dashboards.size > 0) return;
+          desiredGridMirror = null;
+          inspectActiveSerial = null;
+          mirrorRetryState.clear();
           adbMirror.stopAll();
           if (registry.list().some((d) => d.agentConnected)) {
             log('[ws] last dashboard disconnected; stopping mirror on active devices');
@@ -247,9 +313,11 @@ wss.on('connection', (ws, req) => {
           : Buffer.from(data);
       const serial = parseBinaryFrameSerial(buf);
       if (!serial) return;
-      adbMirror.stop(serial);
+      lastFrameAtBySerial.set(serial, Date.now());
+      mirrorRetryState.delete(serial);
+      adbMirror.notifyAgentFrame(serial);
       if (dashboards.size > 0) {
-        pushBinaryFrameToDashboards(buf);
+        pushBinaryFrameToDashboards(buf, serial);
       }
       return;
     }
@@ -261,11 +329,14 @@ wss.on('connection', (ws, req) => {
     if (msg.type === 'TELEMETRY') {
       registry.upsertTelemetry(msg, ws);
     } else if (msg.type === 'FRAME') {
-      adbMirror.stop(msg.serial);
+      lastFrameAtBySerial.set(msg.serial, Date.now());
+      mirrorRetryState.delete(msg.serial);
+      adbMirror.notifyAgentFrame(msg.serial);
       if (dashboards.size > 0) {
         const jpeg = Buffer.from(msg.data, 'base64');
         pushBinaryFrameToDashboards(
           encodeBinaryFrame(msg.serial, msg.timestamp, msg.width, msg.height, 'image/jpeg', jpeg),
+          msg.serial,
         );
       }
     } else {
@@ -300,6 +371,41 @@ setInterval(() => {
 wss.on('error', (err) => {
   log(`[ws] server error: ${err.message}`);
 });
+
+// 미러링 자가 복구 워치독: 5초마다 프레임이 없는 온라인 기기를 감지해 재시도 및 ADB 폴백 전환
+setInterval(() => {
+  if (!desiredGridMirror?.enabled || dashboards.size === 0 || inspectActiveSerial) return;
+  const now = Date.now();
+  if (now - desiredGridMirror.enabledAt < 6_000) return;
+
+  let recovered = 0;
+  for (const d of registry.list()) {
+    if (d.status !== 'ONLINE' || d.screenOn === false) continue;
+    if (!profiles.get(d.deviceType).capabilities.mirror) continue;
+    const lastFrame = lastFrameAtBySerial.get(d.serial) ?? 0;
+    if (now - lastFrame < 10_000) continue;
+
+    const prev = mirrorRetryState.get(d.serial) ?? { attempts: 0, lastRetryAt: 0 };
+    const cooldown = prev.attempts === 0 ? 0 : prev.attempts === 1 ? 12_000 : prev.attempts === 2 ? 25_000 : 45_000;
+    if (now - prev.lastRetryAt < cooldown) continue;
+
+    mirrorRetryState.set(d.serial, { attempts: prev.attempts + 1, lastRetryAt: now });
+    if (prev.attempts === 0) {
+      log(`[mirror-watchdog] retrying Agent/ADB mirror for ${d.alias} (${d.serial})`);
+      void startMirrorForSingleDevice(d, desiredGridMirror.params);
+    } else {
+      log(`[mirror-watchdog] forcing ADB mirror fallback for ${d.alias} (${d.serial}, attempt=${prev.attempts + 1})`);
+      adbMirror.forceStart(d, {
+        fps: desiredGridMirror.params.fps,
+        width: desiredGridMirror.params.width,
+        height: desiredGridMirror.params.height,
+        quality: desiredGridMirror.params.quality,
+      });
+    }
+    recovered++;
+    if (recovered >= 3) break;
+  }
+}, 5_000).unref();
 
 // ═══════════════════════════════════════════ HTTP API :3000
 
@@ -443,9 +549,20 @@ app.post(
     }
     networkPresets.upsertWifiPreset(wifi);
     const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
+    const jobId = typeof req.body?.jobId === 'string' && req.body.jobId.trim() ? req.body.jobId.trim() : randomUUID();
     log(`[api] sync USB Quest Wi-Fi → '${wifi.ssid}' (serial=${serial ?? 'auto'})`);
-    const result = await connectUsbDeviceWifi(wifi, serial);
-    res.status(result.ok ? 200 : 400).json(result);
+    const releaseUsb = wirelessAdb.pauseUsb(serial);
+    try {
+      const result = await connectUsbDeviceWifi(wifi, serial, (ev) => {
+        pushToDashboards({
+          type: 'PROVISION_PROGRESS',
+          progress: { ...ev, jobId, timestamp: Date.now() },
+        });
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    } finally {
+      releaseUsb();
+    }
   }),
 );
 
@@ -507,15 +624,20 @@ app.post(
       }
     }
 
-    const summary = await applyWifiBatch({
-      wifiList,
-      mode,
-      devices: registry.list(),
-      selectedSerials,
-      serverHistoryUrls: snap.allKnownServerUrls,
-      log,
-    });
-    res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+    const releaseUsb = wirelessAdb.pauseUsb();
+    try {
+      const summary = await applyWifiBatch({
+        wifiList,
+        mode,
+        devices: registry.list(),
+        selectedSerials,
+        serverHistoryUrls: snap.allKnownServerUrls,
+        log,
+      });
+      res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+    } finally {
+      releaseUsb();
+    }
   }),
 );
 
@@ -597,6 +719,7 @@ app.post(
   asyncRoute(async (req, res) => {
     const alias = typeof req.body?.alias === 'string' ? req.body.alias : undefined;
     const serial = typeof req.body?.serial === 'string' ? req.body.serial : undefined;
+    const jobId = typeof req.body?.jobId === 'string' && req.body.jobId.trim() ? req.body.jobId.trim() : randomUUID();
     const wifi = parseWifiOptions(req.body?.wifi);
     if (wifi) {
       networkPresets.upsertWifiPreset(wifi);
@@ -604,15 +727,29 @@ app.post(
     log(
       `[api] provision USB Quest (serial=${serial ?? 'auto'}, alias=${alias ?? 'auto'}, wifi=${wifi?.ssid ?? 'keep'})`,
     );
-    const result = await provisionUsbQuest(
-      WS_PORT,
-      alias,
-      (s) => registry.get(s)?.agentConnected === true,
-      profiles,
-      serial,
-      wifi,
-    );
-    res.status(result.ok ? 200 : 400).json(result);
+    const releaseUsb = wirelessAdb.pauseUsb(serial);
+    try {
+      const result = await provisionUsbQuest(
+        WS_PORT,
+        alias,
+        (s) => registry.get(s)?.agentConnected === true,
+        profiles,
+        serial,
+        wifi,
+        (ev) => {
+          pushToDashboards({
+            type: 'PROVISION_PROGRESS',
+            progress: { ...ev, jobId, timestamp: Date.now() },
+          });
+        },
+      );
+      if (result.ok && result.serial) {
+        wirelessAdb.markAutoDone(result.serial);
+      }
+      res.status(result.ok ? 200 : 400).json(result);
+    } finally {
+      releaseUsb();
+    }
   }),
 );
 
@@ -640,6 +777,7 @@ app.post(
     const reinstallOnConflict = req.query.reinstall !== '0';
     const wifiConcurrency = Math.max(1, Math.min(8, Number(req.query.wifiConcurrency ?? 3) || 3));
 
+    const releaseUsb = wirelessAdb.pauseUsb();
     try {
       await pipeline(req, fs.createWriteStream(tmpApk));
       const stat = fs.statSync(tmpApk);
@@ -663,6 +801,7 @@ app.post(
       });
       res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
     } finally {
+      releaseUsb();
       try {
         fs.rmSync(tmpApk, { force: true });
       } catch {
@@ -693,16 +832,21 @@ app.post(
     const wifiConcurrency = Math.max(1, Math.min(8, Number(req.body?.wifiConcurrency ?? 3) || 3));
 
     log(`[api] batch APK install from path '${apkPath}' (targets=${selectedSerials ? selectedSerials.length : 'ALL'})`);
-    const summary = await installApkBatch({
-      apkPath,
-      devices: registry.list(),
-      selectedSerials,
-      reinstallOnConflict,
-      wifiConcurrency,
-      wsPort: WS_PORT,
-      log,
-    });
-    res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+    const releaseUsb = wirelessAdb.pauseUsb();
+    try {
+      const summary = await installApkBatch({
+        apkPath,
+        devices: registry.list(),
+        selectedSerials,
+        reinstallOnConflict,
+        wifiConcurrency,
+        wsPort: WS_PORT,
+        log,
+      });
+      res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+    } finally {
+      releaseUsb();
+    }
   }),
 );
 
@@ -725,16 +869,21 @@ app.post(
       : undefined;
 
     log(`[api] batch Agent APK update (v${LATEST_AGENT_VERSION}, targets=${selectedSerials ? selectedSerials.length : 'ALL'})`);
-    const summary = await installApkBatch({
-      apkPath: agentApk,
-      devices: registry.list(),
-      selectedSerials,
-      reinstallOnConflict: true,
-      isAgentUpdate: true,
-      wsPort: WS_PORT,
-      log,
-    });
-    res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+    const releaseUsb = wirelessAdb.pauseUsb();
+    try {
+      const summary = await installApkBatch({
+        apkPath: agentApk,
+        devices: registry.list(),
+        selectedSerials,
+        reinstallOnConflict: true,
+        isAgentUpdate: true,
+        wsPort: WS_PORT,
+        log,
+      });
+      res.status(summary.succeeded > 0 ? 200 : 400).json(summary);
+    } finally {
+      releaseUsb();
+    }
   }),
 );
 
@@ -799,6 +948,29 @@ app.post(
     }
     const body = req.body;
     const targets = registry.resolveTargets(body.target);
+    if (body.action === 'SET_MIRROR') {
+      if (body.target === 'ALL') {
+        if (body.params?.enabled === true) {
+          desiredGridMirror = { enabled: true, params: { ...body.params, stereo: false }, enabledAt: Date.now() };
+          inspectActiveSerial = null;
+          mirrorRetryState.clear();
+        } else if (body.params?.enabled === false) {
+          desiredGridMirror = null;
+          inspectActiveSerial = null;
+          mirrorRetryState.clear();
+        }
+        if (targets.length === 0) {
+          res.json({ results: [] });
+          return;
+        }
+      } else if (typeof body.target === 'string') {
+        if (body.params?.enabled === true && (body.params?.width ?? 0) >= 960) {
+          inspectActiveSerial = body.target;
+        } else if (body.params?.enabled === false && inspectActiveSerial === body.target) {
+          inspectActiveSerial = null;
+        }
+      }
+    }
     if (targets.length === 0) {
       res.status(404).json({ error: 'no matching devices', results: [] });
       return;
@@ -851,7 +1023,9 @@ app.post(
         });
       }
     }
-    pushToDashboards({ type: 'COMMAND_RESULT', action: body.action, results });
+    if (results.length > 0) {
+      pushToDashboards({ type: 'COMMAND_RESULT', action: body.action, results });
+    }
     const failed = results.filter((r) => !r.success).length;
     log(`[api] ${body.action} done: ${results.length - failed} ok, ${failed} failed`);
     res.json({ results });

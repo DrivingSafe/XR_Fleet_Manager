@@ -86,7 +86,7 @@ export class FrameStore {
       for (const [s, f] of batch) {
         const prev = this.frames.get(s);
         this.frames.set(s, f);
-        if (prev?.isObjectUrl) revokeLater(prev.src, 2_000);
+        if (prev?.isObjectUrl) revokeLater(prev.src, 500);
         this.emit(s);
       }
     };

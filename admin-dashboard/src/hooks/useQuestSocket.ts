@@ -4,6 +4,7 @@ import type {
   DashboardMessage,
   DeviceCommandResult,
   DeviceSnapshot,
+  ProvisionProgressEvent,
 } from '@protocol';
 import { FrameStore } from './frameStore';
 
@@ -65,14 +66,17 @@ export interface QuestSocket {
   lastRun: CommandRun | null;
   /** HTTP 오류 (서버 다운, 400/404 등) */
   error: string | null;
-  sendCommand: (req: CommandRequest, opts?: { background?: boolean }) => Promise<void>;
+  /** 실시간 USB 등록/Wi-Fi 동기화 진행 상태 */
+  provisionProgress: ProvisionProgressEvent | null;
+  sendCommand: (req: CommandRequest, opts?: { background?: boolean; quietResult?: boolean }) => Promise<void>;
   fetchInstalledApps: (serial: string) => Promise<InstalledApp[]>;
-  provisionUsb: (alias?: string, serial?: string, wifi?: WifiProvisionInput) => Promise<ProvisionResult>;
-  syncUsbWifi: (wifi: WifiProvisionInput, serial?: string) => Promise<ProvisionResult>;
+  provisionUsb: (alias?: string, serial?: string, wifi?: WifiProvisionInput, jobId?: string) => Promise<ProvisionResult>;
+  syncUsbWifi: (wifi: WifiProvisionInput, serial?: string, jobId?: string) => Promise<ProvisionResult>;
   fetchHostWifi: () => Promise<HostWifiInfo | null>;
   removeDevice: (serial: string) => Promise<void>;
   clearFrames: (serial?: string) => void;
   dismissResult: () => void;
+  clearProvisionProgress: () => void;
 }
 
 /**
@@ -91,8 +95,10 @@ export function useQuestSocket(): QuestSocket {
   const [busy, setBusy] = useState(false);
   const [lastRun, setLastRun] = useState<CommandRun | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [provisionProgress, setProvisionProgress] = useState<ProvisionProgressEvent | null>(null);
   const attempt = useRef(0);
   const fgInFlightRef = useRef(0);
+  const quietUntilRef = useRef<{ action: CommandRequest['action']; until: number } | null>(null);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -145,7 +151,14 @@ export function useQuestSocket(): QuestSocket {
             timestamp: msg.timestamp,
           });
         } else if (msg.type === 'COMMAND_RESULT') {
+          if (msg.results.length === 0) return;
+          const q = quietUntilRef.current;
+          if (q && q.action === msg.action && Date.now() <= q.until && msg.results.every((r) => r.success)) {
+            return;
+          }
           setLastRun({ action: msg.action, at: Date.now(), results: msg.results });
+        } else if (msg.type === 'PROVISION_PROGRESS') {
+          setProvisionProgress(msg.progress);
         }
       };
       ws.onclose = () => {
@@ -165,31 +178,41 @@ export function useQuestSocket(): QuestSocket {
     };
   }, [frameStore]);
 
-  const sendCommand = useCallback(async (req: CommandRequest, opts?: { background?: boolean }) => {
-    const isBackground = opts?.background === true;
-    if (!isBackground) {
-      fgInFlightRef.current += 1;
-      setBusy(true);
-    }
-    setError(null);
-    try {
-      const res = await fetch(`${API_URL}/api/commands`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(req),
-      });
-      const body = (await res.json()) as { results?: DeviceCommandResult[]; error?: string };
-      if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
-      setLastRun({ action: req.action, at: Date.now(), results: body.results ?? [] });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (!isBackground) {
-        fgInFlightRef.current = Math.max(0, fgInFlightRef.current - 1);
-        if (fgInFlightRef.current === 0) setBusy(false);
+  const sendCommand = useCallback(
+    async (req: CommandRequest, opts?: { background?: boolean; quietResult?: boolean }) => {
+      const isBackground = opts?.background === true;
+      const quiet = opts?.quietResult === true;
+      if (quiet) {
+        quietUntilRef.current = { action: req.action, until: Date.now() + 5_000 };
       }
-    }
-  }, []);
+      if (!isBackground) {
+        fgInFlightRef.current += 1;
+        setBusy(true);
+      }
+      setError(null);
+      try {
+        const res = await fetch(`${API_URL}/api/commands`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(req),
+        });
+        const body = (await res.json()) as { results?: DeviceCommandResult[]; error?: string };
+        if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+        const results = body.results ?? [];
+        if (!quiet && results.length > 0) {
+          setLastRun({ action: req.action, at: Date.now(), results });
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!isBackground) {
+          fgInFlightRef.current = Math.max(0, fgInFlightRef.current - 1);
+          if (fgInFlightRef.current === 0) setBusy(false);
+        }
+      }
+    },
+    [],
+  );
 
   const fetchInstalledApps = useCallback(async (serial: string): Promise<InstalledApp[]> => {
     setError(null);
@@ -211,12 +234,12 @@ export function useQuestSocket(): QuestSocket {
   }, []);
 
   const provisionUsb = useCallback(
-    async (alias?: string, serial?: string, wifi?: WifiProvisionInput): Promise<ProvisionResult> => {
+    async (alias?: string, serial?: string, wifi?: WifiProvisionInput, jobId?: string): Promise<ProvisionResult> => {
       try {
         const res = await fetch(`${API_URL}/api/provision`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ alias, serial, ...(wifi?.ssid?.trim() ? { wifi } : {}) }),
+          body: JSON.stringify({ alias, serial, jobId, ...(wifi?.ssid?.trim() ? { wifi } : {}) }),
         });
         return (await res.json()) as ProvisionResult;
       } catch (e) {
@@ -226,18 +249,21 @@ export function useQuestSocket(): QuestSocket {
     [],
   );
 
-  const syncUsbWifi = useCallback(async (wifi: WifiProvisionInput, serial?: string): Promise<ProvisionResult> => {
-    try {
-      const res = await fetch(`${API_URL}/api/wifi/sync`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ serial, wifi }),
-      });
-      return (await res.json()) as ProvisionResult;
-    } catch (e) {
-      return { ok: false, message: e instanceof Error ? e.message : String(e) };
-    }
-  }, []);
+  const syncUsbWifi = useCallback(
+    async (wifi: WifiProvisionInput, serial?: string, jobId?: string): Promise<ProvisionResult> => {
+      try {
+        const res = await fetch(`${API_URL}/api/wifi/sync`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ serial, wifi, jobId }),
+        });
+        return (await res.json()) as ProvisionResult;
+      } catch (e) {
+        return { ok: false, message: e instanceof Error ? e.message : String(e) };
+      }
+    },
+    [],
+  );
 
   const fetchHostWifi = useCallback(async (): Promise<HostWifiInfo | null> => {
     try {
@@ -269,6 +295,10 @@ export function useQuestSocket(): QuestSocket {
     setError(null);
   }, []);
 
+  const clearProvisionProgress = useCallback(() => {
+    setProvisionProgress(null);
+  }, []);
+
   const list = useMemo(
     () => Object.values(devices).sort((a, b) => a.alias.localeCompare(b.alias, undefined, { numeric: true })),
     [devices],
@@ -281,6 +311,7 @@ export function useQuestSocket(): QuestSocket {
     busy,
     lastRun,
     error,
+    provisionProgress,
     sendCommand,
     fetchInstalledApps,
     provisionUsb,
@@ -289,5 +320,6 @@ export function useQuestSocket(): QuestSocket {
     removeDevice,
     clearFrames,
     dismissResult,
+    clearProvisionProgress,
   };
 }

@@ -25,6 +25,11 @@ export interface AdbMirrorOptions {
 const JPEG_SOI = Buffer.from([0xff, 0xd8]);
 const JPEG_EOI = Buffer.from([0xff, 0xd9]);
 const SCREENCAP_FALLBACK_INTERVAL_MS = 1_500;
+const MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024;
+const STREAM_STALL_TIMEOUT_MS = 15_000;
+const TRANSCODE_TIMEOUT_MS = 5_000;
+const ADB_CONNECT_TIMEOUT_MS = 6_000;
+const AGENT_FRAME_SUPPRESS_MS = 12_000;
 
 function transcodePngToJpeg(
   png: Buffer,
@@ -35,6 +40,7 @@ function transcodePngToJpeg(
 ): Promise<Buffer | null> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
+    let settled = false;
     const vf = cropLeftEye ? `crop=iw/2:ih:0:0,scale=${width}:-2` : `scale=${width}:-2`;
     const ff = spawn(
       ffmpegBin,
@@ -42,6 +48,10 @@ function transcodePngToJpeg(
         '-hide_banner',
         '-loglevel',
         'error',
+        '-threads',
+        '1',
+        '-filter_threads',
+        '1',
         '-f',
         'image2pipe',
         '-vcodec',
@@ -62,13 +72,27 @@ function transcodePngToJpeg(
       ],
       { stdio: ['pipe', 'pipe', 'ignore'] },
     );
+    const done = (val: Buffer | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => {
+      try {
+        ff.kill();
+      } catch {
+        /* ignore */
+      }
+      done(null);
+    }, TRANSCODE_TIMEOUT_MS);
     ff.stdout.on('data', (c: Buffer) => chunks.push(c));
     ff.stdout.on('error', () => {});
     ff.stdin.on('error', () => {});
-    ff.on('error', () => resolve(null));
+    ff.on('error', () => done(null));
     ff.on('close', (code) => {
-      if (code === 0 && chunks.length > 0) resolve(Buffer.concat(chunks));
-      else resolve(null);
+      if (code === 0 && chunks.length > 0) done(Buffer.concat(chunks));
+      else done(null);
     });
     ff.stdin.end(png);
   });
@@ -128,7 +152,7 @@ interface MirrorProfile {
   singleEye: boolean;
 }
 
-function resolveMirrorProfile(opts?: AdbMirrorOptions, deviceType = 'QUEST'): MirrorProfile {
+function resolveMirrorProfile(opts?: AdbMirrorOptions, deviceType = 'QUEST', fleetSize = 1): MirrorProfile {
   const fps = Math.max(1, Math.min(30, Math.round(opts?.fps ?? 8)));
   const rawW = Math.max(160, Math.min(1280, Math.round(opts?.width ?? 480)));
   const rawH = Math.max(90, Math.min(720, Math.round(opts?.height ?? 270)));
@@ -136,7 +160,10 @@ function resolveMirrorProfile(opts?: AdbMirrorOptions, deviceType = 'QUEST'): Mi
   const width = Math.max(160, Math.round(rawW / 16) * 16);
   const height = Math.max(96, Math.round(rawH / 16) * 16);
   const singleEye = deviceType === 'QUEST';
-  const bitRate = width >= 960 ? 1_800_000 : fps <= 6 ? 600_000 : 1_000_000;
+  let bitRate = width >= 960 ? 1_800_000 : fps <= 6 ? 600_000 : 1_000_000;
+  if (fleetSize >= 10 && width <= 480) {
+    bitRate = Math.min(bitRate, 450_000);
+  }
   const quality = opts?.quality ?? 45;
   // ffmpeg mjpeg -q:v: 2(최고) ~ 31(최저). quality 35→10, 45→8, 55→6
   const qscale = Math.max(3, Math.min(14, Math.round(16 - quality * 0.18)));
@@ -149,6 +176,8 @@ interface MirrorSession {
   ip: string;
   profile: MirrorProfile;
   procs: ChildProcess[];
+  startedAt: number;
+  lastFrameAt: number;
 }
 
 /**
@@ -159,6 +188,7 @@ interface MirrorSession {
 export class AdbMirrorManager {
   private readonly sessions = new Map<string, MirrorSession>();
   private readonly wanted = new Map<string, AdbMirrorOptions | undefined>();
+  private readonly agentFrameUntil = new Map<string, number>();
   private readonly ffmpegBin = resolveFfmpegBin();
 
   constructor(
@@ -167,20 +197,30 @@ export class AdbMirrorManager {
     private readonly log: (msg: string) => void = () => undefined,
   ) {}
 
+  notifyAgentFrame(serial: string): void {
+    this.agentFrameUntil.set(serial, Date.now() + AGENT_FRAME_SUPPRESS_MS);
+    if (this.sessions.has(serial)) {
+      this.stopSessionOnly(serial);
+    }
+  }
+
   syncDevices(devices: DeviceSnapshot[], enabled: boolean, opts?: AdbMirrorOptions): void {
+    const fleetSize = Math.max(devices.length, this.wanted.size);
     let idx = 0;
     for (const d of devices) {
       if (!enabled) {
         this.wanted.delete(d.serial);
+        this.agentFrameUntil.delete(d.serial);
         this.stop(d.serial);
         continue;
       }
       this.wanted.set(d.serial, opts);
-      // 슬립/미착용(screenOn === false) 상태에서는 무선 채널 보호를 위해 깨어날 때까지 대기
-      if (d.sdkConnected || d.status !== 'ONLINE' || d.ip === '0.0.0.0' || d.screenOn === false) {
+      const suppressed = Date.now() < (this.agentFrameUntil.get(d.serial) ?? 0);
+      // 슬립/미착용(screenOn === false) 또는 Agent 프레임 수신 중에는 무선 채널 보호를 위해 대기
+      if (d.sdkConnected || suppressed || d.status !== 'ONLINE' || d.ip === '0.0.0.0' || d.screenOn === false) {
         this.stopSessionOnly(d.serial);
       } else {
-        this.start(d.serial, d.ip, opts, idx * 120, d.deviceType);
+        this.start(d.serial, d.ip, opts, idx * 250, d.deviceType, fleetSize);
         idx++;
       }
     }
@@ -190,20 +230,42 @@ export class AdbMirrorManager {
     const isWanted = this.wanted.has(d.serial);
     const opts = this.wanted.get(d.serial);
     const s = this.sessions.get(d.serial);
-    if (d.sdkConnected || d.status !== 'ONLINE' || d.ip === '0.0.0.0' || d.screenOn === false) {
+    const suppressed = Date.now() < (this.agentFrameUntil.get(d.serial) ?? 0);
+    if (d.sdkConnected || suppressed || d.status !== 'ONLINE' || d.ip === '0.0.0.0' || d.screenOn === false) {
       if (s) this.stopSessionOnly(d.serial);
       return;
     }
     if (s) {
       s.ip = d.ip;
     } else if (isWanted) {
-      this.start(d.serial, d.ip, opts, 0, d.deviceType);
+      this.start(d.serial, d.ip, opts, 0, d.deviceType, Math.max(1, this.wanted.size));
     }
   }
 
-  start(serial: string, ip: string, opts?: AdbMirrorOptions, initialDelayMs = 0, deviceType = 'QUEST'): void {
+  forceStart(device: DeviceSnapshot, opts?: AdbMirrorOptions): void {
+    this.agentFrameUntil.delete(device.serial);
+    this.wanted.set(device.serial, opts);
+    if (device.status !== 'ONLINE' || device.ip === '0.0.0.0' || device.screenOn === false) return;
+    const existing = this.sessions.get(device.serial);
+    if (existing?.active && existing.lastFrameAt > 0 && Date.now() - existing.lastFrameAt < 10_000) {
+      return;
+    }
+    if (existing) {
+      this.stopSessionOnly(device.serial);
+    }
+    this.start(device.serial, device.ip, opts, 0, device.deviceType, Math.max(1, this.wanted.size));
+  }
+
+  start(
+    serial: string,
+    ip: string,
+    opts?: AdbMirrorOptions,
+    initialDelayMs = 0,
+    deviceType = 'QUEST',
+    fleetSize = Math.max(1, this.wanted.size),
+  ): void {
     if ((!this.adb.captureScreen && !this.ffmpegBin) || ip === '0.0.0.0') return;
-    const profile = resolveMirrorProfile(opts, deviceType);
+    const profile = resolveMirrorProfile(opts, deviceType, fleetSize);
     const existing = this.sessions.get(serial);
     if (existing?.active) {
       existing.ip = ip;
@@ -216,7 +278,7 @@ export class AdbMirrorManager {
       if (!changed) return;
       this.stopSessionOnly(serial);
     }
-    const state: MirrorSession = { active: true, ip, profile, procs: [] };
+    const state: MirrorSession = { active: true, ip, profile, procs: [], startedAt: Date.now(), lastFrameAt: 0 };
     this.sessions.set(serial, state);
     this.log(
       `[adb-mirror] started for ${serial} (${ip}, mode=${
@@ -234,6 +296,7 @@ export class AdbMirrorManager {
 
   stop(serial: string): void {
     this.wanted.delete(serial);
+    this.agentFrameUntil.delete(serial);
     this.stopSessionOnly(serial);
   }
 
@@ -256,6 +319,7 @@ export class AdbMirrorManager {
 
   stopAll(): void {
     this.wanted.clear();
+    this.agentFrameUntil.clear();
     for (const serial of [...this.sessions.keys()]) this.stopSessionOnly(serial);
   }
 
@@ -297,9 +361,11 @@ export class AdbMirrorManager {
               ? await transcodePngToJpeg(png, this.ffmpegBin, outW, state.profile.qscale, state.profile.singleEye)
               : null;
             if (!state.active) return;
+            const now = Date.now();
+            state.lastFrameAt = now;
             this.onFrame({
               serial,
-              timestamp: Date.now(),
+              timestamp: now,
               width: jpeg ? outW : 0,
               height: 0,
               data: jpeg ?? png,
@@ -311,9 +377,12 @@ export class AdbMirrorManager {
           consecutiveFailures++;
           const msg = e instanceof Error ? e.message : String(e);
           if (consecutiveFailures >= 5) {
-            this.log(`[adb-mirror] stopped for ${serial} after 5 failures: ${msg}`);
-            this.stopSessionOnly(serial);
-            return;
+            this.log(`[adb-mirror] screencap failed 5 times for ${serial} (${msg}); backing off 10s`);
+            consecutiveFailures = 0;
+            await new Promise<void>((resolve) => {
+              state.timer = setTimeout(resolve, 10_000);
+            });
+            continue;
           }
           await new Promise<void>((resolve) => {
             state.timer = setTimeout(resolve, consecutiveFailures * 1_000);
@@ -321,8 +390,10 @@ export class AdbMirrorManager {
           continue;
         }
         if (!state.active) return;
+        const nextDelayMs =
+          this.sessions.size >= 8 ? 2_500 + Math.floor(Math.random() * 600) : SCREENCAP_FALLBACK_INTERVAL_MS;
         await new Promise<void>((resolve) => {
-          state.timer = setTimeout(resolve, SCREENCAP_FALLBACK_INTERVAL_MS);
+          state.timer = setTimeout(resolve, nextDelayMs);
         });
       }
     }
@@ -363,6 +434,10 @@ export class AdbMirrorManager {
           '-hide_banner',
           '-loglevel',
           'error',
+          '-threads',
+          '1',
+          '-filter_threads',
+          '1',
           '-flags',
           'low_delay',
           '-probesize',
@@ -394,10 +469,26 @@ export class AdbMirrorManager {
       ffProc.stdout.on('error', () => {});
       adbProc.stdout.pipe(ffProc.stdin);
 
+      let done = false;
+      let stallTimer: NodeJS.Timeout | undefined;
+      const resetStallWatchdog = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          if (done || !state.active) return;
+          this.log(`[adb-mirror] h264 stream stalled for ${serial}; restarting pipeline`);
+          finish();
+        }, STREAM_STALL_TIMEOUT_MS);
+      };
+      resetStallWatchdog();
+
       let buf: Buffer = Buffer.alloc(0);
       ffProc.stdout.on('data', (chunk: Buffer) => {
-        if (!state.active) return;
+        if (!state.active || done) return;
         buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        if (buf.length > MAX_STREAM_BUF_BYTES) {
+          buf = Buffer.alloc(0);
+          return;
+        }
         while (true) {
           const soi = buf.indexOf(JPEG_SOI);
           if (soi === -1) {
@@ -412,9 +503,12 @@ export class AdbMirrorManager {
           const jpeg = Buffer.from(buf.subarray(soi, eoi + 2));
           buf = buf.subarray(eoi + 2);
           framesSent++;
+          resetStallWatchdog();
+          const now = Date.now();
+          state.lastFrameAt = now;
           this.onFrame({
             serial,
-            timestamp: Date.now(),
+            timestamp: now,
             width: outWidth,
             height,
             data: jpeg,
@@ -424,14 +518,24 @@ export class AdbMirrorManager {
         }
       });
 
-      let done = false;
       const finish = () => {
         if (done) return;
         done = true;
+        if (stallTimer) clearTimeout(stallTimer);
         const p1 = state.procs.indexOf(adbProc);
         if (p1 !== -1) state.procs.splice(p1, 1);
         const p2 = state.procs.indexOf(ffProc);
         if (p2 !== -1) state.procs.splice(p2, 1);
+        try {
+          adbProc.stdout.unpipe(ffProc.stdin);
+        } catch {
+          /* ignore */
+        }
+        try {
+          ffProc.stdin.destroy();
+        } catch {
+          /* ignore */
+        }
         try {
           adbProc.kill();
         } catch {
@@ -463,15 +567,33 @@ export class AdbMirrorManager {
       }
       const connect = spawn(adbBin, ['connect', target], { stdio: 'ignore' });
       state.procs.push(connect);
+      let connectDone = false;
       const removeConnect = () => {
         const idx = state.procs.indexOf(connect);
         if (idx !== -1) state.procs.splice(idx, 1);
       };
+      const connectTimer = setTimeout(() => {
+        if (connectDone) return;
+        connectDone = true;
+        removeConnect();
+        try {
+          connect.kill();
+        } catch {
+          /* ignore */
+        }
+        resolve(0);
+      }, ADB_CONNECT_TIMEOUT_MS);
       connect.on('close', () => {
+        if (connectDone) return;
+        connectDone = true;
+        clearTimeout(connectTimer);
         removeConnect();
         startPipeline(resolve);
       });
       connect.on('error', () => {
+        if (connectDone) return;
+        connectDone = true;
+        clearTimeout(connectTimer);
         removeConnect();
         resolve(0);
       });

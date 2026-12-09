@@ -10,7 +10,7 @@ import GroupSection from './components/GroupSection';
 import KpiBar from './components/KpiBar';
 import MirrorModal from './components/MirrorModal';
 import ResultsPanel from './components/ResultsPanel';
-import UsbProvisionModal from './components/UsbProvisionModal';
+import UsbProvisionModal, { type BatchProvisionProgress } from './components/UsbProvisionModal';
 import WirelessAdbPanel from './components/WirelessAdbPanel';
 import { useAdbStatus } from './hooks/useAdbStatus';
 import {
@@ -57,7 +57,7 @@ const INSPECT_MIRROR_PRESETS: Record<
 const VIEW_KEY = 'questmdm.viewMode';
 const SORT_KEY = 'questmdm.sortMode';
 const THEME_KEY = 'questmdm.theme';
-const MIRROR_KEY = 'questmdm.gridMirror';
+const MIRROR_KEY = 'questmdm.gridMirror.v2';
 const STREAM_QUALITY_KEY = 'questmdm.streamQuality';
 const TOP_COLLAPSED_KEY = 'questmdm.topCollapsed';
 const FOCUS_MODE_KEY = 'questmdm.focusMode';
@@ -117,6 +117,7 @@ export default function App() {
     busy,
     lastRun,
     error,
+    provisionProgress,
     sendCommand,
     fetchInstalledApps,
     provisionUsb,
@@ -125,13 +126,14 @@ export default function App() {
     removeDevice,
     clearFrames,
     dismissResult,
+    clearProvisionProgress,
   } = useQuestSocket();
   const { status: adbStatus, byIp: adbByIp, refresh: refreshAdb } = useAdbStatus(API_URL, connected);
   const now = useNow();
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [gridMirror, setGridMirror] = useState<boolean>(
-    () => readStorage<'on' | 'off'>(MIRROR_KEY, ['on', 'off'], 'off') === 'on',
+    () => readStorage<'on' | 'off'>(MIRROR_KEY, ['on', 'off'], 'on') === 'on',
   );
   const autoResumedMirror = useRef(false);
   const [inspectSerial, setInspectSerial] = useState<string | null>(null);
@@ -143,6 +145,9 @@ export default function App() {
   const [provisionSerial, setProvisionSerial] = useState('');
   const [provisioning, setProvisioning] = useState(false);
   const [provisionRes, setProvisionRes] = useState<ProvisionResult | null>(null);
+  const [activeProvisionJobId, setActiveProvisionJobId] = useState<string | null>(null);
+  const [provisionStartedAt, setProvisionStartedAt] = useState<number | null>(null);
+  const [batchProgress, setBatchProgress] = useState<BatchProvisionProgress | null>(null);
   const [syncWifiEnabled, setSyncWifiEnabled] = useState(true);
   const [wifiSsid, setWifiSsid] = useState(() => {
     try {
@@ -284,21 +289,23 @@ export default function App() {
     }
   }, []);
 
-  // 새로고침/재연결 시 화면 모니터링이 켜져 있었다면 자동으로 재개
+  // 초기 접속·새로고침·재연결 시 모니터링이 켜져 있으면 즉시 활성화 (기기 연결 전에도 서버에 상태 등록)
   useEffect(() => {
     if (!connected) {
       autoResumedMirror.current = false;
       return;
     }
     if (!gridMirror || autoResumedMirror.current) return;
-    if (!devices.some((d) => d.agentConnected)) return;
     autoResumedMirror.current = true;
-    void sendCommand({
-      target: 'ALL',
-      action: 'SET_MIRROR',
-      params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false },
-    });
-  }, [connected, gridMirror, devices, sendCommand, streamQuality]);
+    void sendCommand(
+      {
+        target: 'ALL',
+        action: 'SET_MIRROR',
+        params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false },
+      },
+      { background: true, quietResult: true },
+    );
+  }, [connected, gridMirror, sendCommand, streamQuality]);
 
   // 목록에서 사라진 기기가 선택에 남지 않도록 정리
   useEffect(() => {
@@ -420,7 +427,8 @@ export default function App() {
     const next = !gridMirror;
     setGridMirror(next);
     if (!next) clearFrames();
-    send({
+    void sendCommand({
+      target: 'ALL',
       action: 'SET_MIRROR',
       params: next ? { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false } : { enabled: false },
     });
@@ -449,11 +457,14 @@ export default function App() {
     setInspectSerial(null);
     if (!gridMirror) clearFrames(serial);
     if (gridMirror) {
-      void sendCommand({
-        target: 'ALL',
-        action: 'SET_MIRROR',
-        params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false },
-      });
+      void sendCommand(
+        {
+          target: 'ALL',
+          action: 'SET_MIRROR',
+          params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false },
+        },
+        { background: true, quietResult: true },
+      );
     } else {
       void sendCommand({
         target: serial,
@@ -633,19 +644,39 @@ export default function App() {
     [devices, latestAgentVersion],
   );
 
+  const createJobId = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
   const runSyncWifiOnly = async () => {
     const wifi = buildWifiPayload();
     if (!wifi) return;
     setProvisioning(true);
     setProvisionRes(null);
+    setProvisionStartedAt(Date.now());
+    setBatchProgress(null);
+    clearProvisionProgress();
     try {
       const targets = readyUsbDevices;
       if (targets.length > 1) {
         let okCount = 0;
         const msgs: string[] = [];
-        for (const u of targets) {
-          const res = await syncUsbWifi(wifi, u.serial);
+        const completed: Array<{ serial: string; ok: boolean; label: string }> = [];
+        for (let i = 0; i < targets.length; i++) {
+          const u = targets[i];
+          const jobId = createJobId();
+          setActiveProvisionJobId(jobId);
+          clearProvisionProgress();
+          setBatchProgress({
+            current: i + 1,
+            total: targets.length,
+            currentSerial: u.serial,
+            completed: [...completed],
+          });
+          const res = await syncUsbWifi(wifi, u.serial, jobId);
           if (res.ok) okCount++;
+          completed.push({ serial: u.serial, ok: res.ok, label: res.deviceWifiIp ?? res.message });
           msgs.push(`${u.serial}: ${res.deviceWifiIp ?? res.message}`);
         }
         setProvisionRes({
@@ -653,26 +684,38 @@ export default function App() {
           message: `USB 기기 Wi-Fi 일괄 변경 (${okCount}/${targets.length}대 성공) — ${msgs.join(' | ')}`,
         });
       } else {
-        const res = await syncUsbWifi(wifi, provisionSerial || readyUsbDevices[0]?.serial || undefined);
+        const jobId = createJobId();
+        setActiveProvisionJobId(jobId);
+        const res = await syncUsbWifi(wifi, provisionSerial || readyUsbDevices[0]?.serial || undefined, jobId);
         setProvisionRes(res);
       }
       await refreshAdb(true);
     } finally {
       setProvisioning(false);
+      setActiveProvisionJobId(null);
+      setProvisionStartedAt(null);
+      setBatchProgress(null);
     }
   };
 
   const runProvision = async (targetSerial?: string) => {
+    const jobId = createJobId();
     setProvisioning(true);
     setProvisionRes(null);
+    setBatchProgress(null);
+    setProvisionStartedAt(Date.now());
+    setActiveProvisionJobId(jobId);
+    clearProvisionProgress();
     try {
       const wifi = syncWifiEnabled ? buildWifiPayload() : undefined;
-      const res = await provisionUsb(newAlias, targetSerial || provisionSerial || undefined, wifi);
+      const res = await provisionUsb(newAlias, targetSerial || provisionSerial || undefined, wifi, jobId);
       setProvisionRes(res);
       if (res.ok) setNewAlias('');
       await refreshAdb(true);
     } finally {
       setProvisioning(false);
+      setActiveProvisionJobId(null);
+      setProvisionStartedAt(null);
     }
   };
 
@@ -681,14 +724,28 @@ export default function App() {
     if (targets.length === 0) return;
     setProvisioning(true);
     setProvisionRes(null);
+    setProvisionStartedAt(Date.now());
     const wifi = syncWifiEnabled ? buildWifiPayload() : undefined;
     let okCount = 0;
     const msgs: string[] = [];
+    const completed: Array<{ serial: string; ok: boolean; label: string }> = [];
     try {
-      for (const u of targets) {
-        const res = await provisionUsb(undefined, u.serial, wifi);
+      for (let i = 0; i < targets.length; i++) {
+        const u = targets[i];
+        const jobId = createJobId();
+        setActiveProvisionJobId(jobId);
+        clearProvisionProgress();
+        setBatchProgress({
+          current: i + 1,
+          total: targets.length,
+          currentSerial: u.serial,
+          completed: [...completed],
+        });
+        const res = await provisionUsb(undefined, u.serial, wifi, jobId);
         if (res.ok) okCount++;
-        msgs.push(`${u.serial}: ${res.ok ? res.alias ?? '완료' : res.message}`);
+        const label = res.ok ? res.alias ?? '완료' : res.message;
+        completed.push({ serial: u.serial, ok: res.ok, label });
+        msgs.push(`${u.serial}: ${label}`);
       }
       setProvisionRes({
         ok: okCount === targets.length,
@@ -697,6 +754,9 @@ export default function App() {
       await refreshAdb(true);
     } finally {
       setProvisioning(false);
+      setActiveProvisionJobId(null);
+      setProvisionStartedAt(null);
+      setBatchProgress(null);
     }
   };
 
@@ -1396,6 +1456,13 @@ export default function App() {
           onChangeAlias={setNewAlias}
           provisioning={provisioning}
           provisionRes={provisionRes}
+          provisionProgress={
+            provisionProgress && activeProvisionJobId && provisionProgress.jobId === activeProvisionJobId
+              ? provisionProgress
+              : null
+          }
+          provisionStartedAt={provisionStartedAt}
+          batchProgress={batchProgress}
           syncWifiEnabled={syncWifiEnabled}
           onToggleSyncWifi={setSyncWifiEnabled}
           wifiSsid={wifiSsid}
