@@ -37,16 +37,29 @@ export const TONE: Record<Tone, { text: string; chip: string; dot: string; bar: 
   },
 };
 
-export const RECOVER_WINDOW_MS = 180_000;
+export const RECOVER_WINDOW_MS = 30_000;
 export const TEMP_WARN = 41;
 export const TEMP_HOT = 45;
 
 export type LinkStateKind = 'online' | 'recovering' | 'offline';
 
-export function linkState(d: DeviceSnapshot, now: number): { kind: LinkStateKind; label: string; tone: Tone } {
-  if (d.status === 'ONLINE') return { kind: 'online', label: 'Online', tone: 'ok' };
-  if (now - d.lastSeen <= RECOVER_WINDOW_MS) return { kind: 'recovering', label: 'Recovering', tone: 'warn' };
-  return { kind: 'offline', label: 'Offline', tone: 'error' };
+export function linkState(
+  d: DeviceSnapshot,
+  now: number
+): { kind: LinkStateKind; label: string; tone: Tone; sleeping?: boolean } {
+  if (d.status === 'ONLINE' && d.agentConnected !== false) {
+    if (now - d.lastSeen > 15_000) {
+      return { kind: 'recovering', label: '응답 지연', tone: 'warn' };
+    }
+    if (d.screenOn === false) {
+      return { kind: 'online', label: '슬립(화면 꺼짐)', tone: 'idle', sleeping: true };
+    }
+    return { kind: 'online', label: '온라인', tone: 'ok' };
+  }
+  if (d.lastSeen > 0 && now - d.lastSeen <= RECOVER_WINDOW_MS) {
+    return { kind: 'recovering', label: '연결 끊김', tone: 'warn' };
+  }
+  return { kind: 'offline', label: '오프라인', tone: 'error' };
 }
 
 export function agoText(ms: number): string {

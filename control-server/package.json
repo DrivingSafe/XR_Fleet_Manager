@@ -1,6 +1,6 @@
 {
   "name": "quest-mdm-control-server",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Meta Quest 원격 관제 시스템 - 중앙 제어 허브 (WS :8080, HTTP :3000)",
   "main": "dist/index.js",

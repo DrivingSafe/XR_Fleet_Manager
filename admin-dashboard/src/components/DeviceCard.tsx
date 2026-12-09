@@ -12,7 +12,6 @@ import {
   linkState,
   rssiBars,
   scrcpyView,
-  warnReasons,
   wifiTone,
 } from '../lib/status';
 import FrameView from './FrameView';
@@ -56,7 +55,6 @@ export default memo(function DeviceCard({
 
   const link = linkState(d, now);
   const online = link.kind === 'online';
-  const warns = warnReasons(d);
   const batTone = batteryTone(d.battery, d.isCharging);
   const tempTone = d.temperature >= TEMP_HOT ? 'text-rose-400' : d.temperature >= TEMP_WARN ? 'text-amber-300' : 'text-slate-200';
   const wTone = wifiTone(d.wifiRssi);
@@ -132,13 +130,13 @@ export default memo(function DeviceCard({
       <div>
         <div className="mb-1 flex items-baseline justify-between text-xs">
           <span className="text-slate-400">배터리{d.isCharging ? ' ⚡ 충전 중' : ''}</span>
-          <span className={`font-semibold tabular-nums ${TONE[batTone].text}`}>
+          <span className={`font-semibold tabular-nums ${online ? TONE[batTone].text : 'text-slate-500'}`}>
             {d.battery >= 0 ? `${d.battery}%` : '—'}
           </span>
         </div>
         <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
           <div
-            className={`h-full rounded-full ${TONE[batTone].bar}`}
+            className={`h-full rounded-full ${online ? TONE[batTone].bar : 'bg-slate-600'}`}
             style={{ width: `${Math.max(0, Math.min(100, d.battery))}%` }}
           />
         </div>
@@ -157,7 +155,7 @@ export default memo(function DeviceCard({
               {[1, 2, 3, 4].map((i) => (
                 <span
                   key={i}
-                  className={`w-[3px] rounded-sm ${i <= bars ? TONE[wTone].bar : 'bg-slate-700'}`}
+                  className={`w-[3px] rounded-sm ${online && i <= bars ? TONE[wTone].bar : 'bg-slate-700'}`}
                   style={{ height: 4 + i * 3 }}
                 />
               ))}
@@ -176,40 +174,48 @@ export default memo(function DeviceCard({
       </div>
 
       {/* 상세 수치 */}
-      {(showDetails || warns.length > 0) &&
-        (d.ramUsedPct !== undefined ||
-          d.storageFreeGb !== undefined ||
-          d.volumePct !== undefined ||
-          d.screenOn !== undefined) && (
-          <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-950/60 px-2.5 py-1.5 text-[11px] ring-1 ring-slate-800/80">
-            <div>
-              <div className="text-[10px] text-slate-500">RAM</div>
-              <div className={`font-semibold tabular-nums ${(d.ramUsedPct ?? 0) >= 85 ? 'text-rose-400' : 'text-slate-200'}`}>
-                {d.ramUsedPct !== undefined && d.ramUsedPct >= 0 ? `${d.ramUsedPct}%` : '—'}
-              </div>
+      {showDetails && (
+        <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-950/60 px-2.5 py-1.5 text-[11px] ring-1 ring-slate-800/80">
+          <div>
+            <div className="text-[10px] text-slate-500">RAM</div>
+            <div
+              className={`font-semibold tabular-nums ${
+                !online ? 'text-slate-500' : (d.ramUsedPct ?? 0) >= 85 ? 'text-rose-400' : 'text-slate-200'
+              }`}
+            >
+              {d.ramUsedPct !== undefined && d.ramUsedPct >= 0 ? `${d.ramUsedPct}%` : '—'}
             </div>
-            <div>
-              <div className="text-[10px] text-slate-500">저장여유</div>
-              <div
-                className={`font-semibold tabular-nums ${
-                  d.storageFreeGb !== undefined && d.storageFreeGb < 5 ? 'text-amber-300' : 'text-slate-200'
-                }`}
-              >
-                {d.storageFreeGb !== undefined && d.storageFreeGb >= 0 ? `${d.storageFreeGb.toFixed(1)}GB` : '—'}
-              </div>
+          </div>
+          <div>
+            <div className="text-[10px] text-slate-500">저장여유</div>
+            <div
+              className={`font-semibold tabular-nums ${
+                !online
+                  ? 'text-slate-500'
+                  : d.storageFreeGb !== undefined && d.storageFreeGb < 5
+                  ? 'text-amber-300'
+                  : 'text-slate-200'
+              }`}
+            >
+              {d.storageFreeGb !== undefined && d.storageFreeGb >= 0 ? `${d.storageFreeGb.toFixed(1)}GB` : '—'}
             </div>
-            <div>
-              <div className="text-[10px] text-slate-500">볼륨 · 밝기 · 화면</div>
-              <div className="font-semibold tabular-nums text-slate-200">
-                {d.volumePct !== undefined && d.volumePct >= 0 ? (d.volumePct === 0 ? '🔇0%' : `🔊${d.volumePct}%`) : '—'}
-                {d.brightnessPct !== undefined && d.brightnessPct >= 0 ? ` · ☀${d.brightnessPct}%` : ''}{' '}
+          </div>
+          <div>
+            <div className="text-[10px] text-slate-500">볼륨 · 밝기 · 화면</div>
+            <div className={`font-semibold tabular-nums ${online ? 'text-slate-200' : 'text-slate-500'}`}>
+              {d.volumePct !== undefined && d.volumePct >= 0 ? (d.volumePct === 0 ? '🔇0%' : `🔊${d.volumePct}%`) : '—'}
+              {d.brightnessPct !== undefined && d.brightnessPct >= 0 ? ` · ☀${d.brightnessPct}%` : ''}{' '}
+              {!online ? (
+                <span className="text-slate-500">· 오프라인</span>
+              ) : (
                 <span className={d.screenOn === false ? 'text-slate-500' : 'text-emerald-300'}>
                   {d.screenOn === undefined ? '' : d.screenOn ? '· 켜짐' : '· 슬립'}
                 </span>
-              </div>
+              )}
             </div>
           </div>
-        )}
+        </div>
+      )}
 
       {/* 실시간 미리보기 */}
       {gridMirror && (

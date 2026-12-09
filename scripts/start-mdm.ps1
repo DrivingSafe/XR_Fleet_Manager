@@ -10,7 +10,8 @@ param(
     [switch]$Background,
     [switch]$Dev,
     [switch]$Pull,
-    [switch]$Setup
+    [switch]$Setup,
+    [switch]$WebXr
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
@@ -245,10 +246,10 @@ foreach ($dir in @("control-server", "admin-dashboard")) {
     }
 }
 
-# WebXR 앱 목록 수집 (webxr-apps/*/package.json)
+# WebXR 앱 목록 수집 (-WebXr 옵션 지정 시에만 활성화)
 $WebXrApps = @()
 $WebXrRoot = Join-Path $Root "webxr-apps"
-if (Test-Path $WebXrRoot) {
+if ($WebXr -and (Test-Path $WebXrRoot)) {
     foreach ($appDir in (Get-ChildItem -Path $WebXrRoot -Directory -ErrorAction SilentlyContinue)) {
         $pkgFile = Join-Path $appDir.FullName "package.json"
         if (-not (Test-Path $pkgFile)) { continue }

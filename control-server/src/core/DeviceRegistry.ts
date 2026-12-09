@@ -152,10 +152,33 @@ export class DeviceRegistry extends EventEmitter {
     for (const entry of this.entries.values()) {
       if (entry.socket !== socket) continue;
       entry.socket = null;
-      entry.snapshot = { ...entry.snapshot, status: 'OFFLINE', agentConnected: false };
+      entry.snapshot = { ...entry.snapshot, status: 'OFFLINE', agentConnected: false, screenOn: false };
       entry.lastBroadcastAt = Date.now();
       this.emit('update', entry.snapshot, true);
     }
+  }
+
+  /** 전원 종료/재부팅 등 명령 직후 해당 기기를 즉시 OFFLINE 처리 */
+  markOffline(serial: string): void {
+    const entry = this.entries.get(serial);
+    if (!entry) return;
+    if (entry.socket) {
+      try {
+        entry.socket.terminate?.();
+      } catch {
+        /* ignore */
+      }
+      entry.socket = null;
+    }
+    entry.snapshot = {
+      ...entry.snapshot,
+      status: 'OFFLINE',
+      agentConnected: false,
+      sdkConnected: false,
+      screenOn: false,
+    };
+    entry.lastBroadcastAt = Date.now();
+    this.emit('update', entry.snapshot, true);
   }
 
   get(serial: string): DeviceSnapshot | undefined {
@@ -212,6 +235,7 @@ export class DeviceRegistry extends EventEmitter {
             status: 'OFFLINE',
             agentConnected: false,
             sdkConnected: false,
+            screenOn: false,
           },
         });
       }
@@ -230,6 +254,7 @@ export class DeviceRegistry extends EventEmitter {
         status: 'OFFLINE' as const,
         agentConnected: false,
         sdkConnected: false,
+        screenOn: false,
       }));
       void fs.promises
         .mkdir(path.dirname(targetPath), { recursive: true })
@@ -248,6 +273,7 @@ export class DeviceRegistry extends EventEmitter {
         status: 'OFFLINE' as const,
         agentConnected: false,
         sdkConnected: false,
+        screenOn: false,
       }));
       fs.writeFileSync(this.persistPath, JSON.stringify(data, null, 2), 'utf8');
     } catch {
@@ -259,7 +285,21 @@ export class DeviceRegistry extends EventEmitter {
     const now = Date.now();
     for (const entry of this.entries.values()) {
       if (entry.snapshot.status === 'ONLINE' && now - entry.snapshot.lastSeen > this.offlineMs) {
-        entry.snapshot = { ...entry.snapshot, status: 'OFFLINE' };
+        if (entry.socket) {
+          try {
+            entry.socket.terminate?.();
+          } catch {
+            /* ignore */
+          }
+          entry.socket = null;
+        }
+        entry.snapshot = {
+          ...entry.snapshot,
+          status: 'OFFLINE',
+          agentConnected: false,
+          sdkConnected: false,
+          screenOn: false,
+        };
         entry.lastBroadcastAt = now;
         this.emit('update', entry.snapshot, true);
       }

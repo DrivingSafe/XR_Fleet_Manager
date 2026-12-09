@@ -114,6 +114,8 @@ export default memo(function DeviceTile({
               <span>
                 {link.label} · {agoText(commMs)}
               </span>
+            ) : link.sleeping ? (
+              <span>슬립 (화면 꺼짐)</span>
             ) : gridMirror ? (
               <span className="animate-pulse text-slate-400">화면 수신 대기…</span>
             ) : (
@@ -167,7 +169,10 @@ export default memo(function DeviceTile({
           compact ? 'h-[24px] gap-1.5 px-2 text-[11px]' : 'gap-2 px-3 py-2 text-xs',
         ].join(' ')}
       >
-        <span className={`shrink-0 rounded-full ${compact ? 'h-1.5 w-1.5' : 'h-2 w-2'} ${TONE[link.tone].dot}`} />
+        <span
+          className={`shrink-0 rounded-full ${compact ? 'h-1.5 w-1.5' : 'h-2 w-2'} ${TONE[link.tone].dot}`}
+          title={link.label}
+        />
         <span className="min-w-0 flex-1 truncate font-semibold text-slate-100">{d.alias}</span>
 
         {!essentialOnly && d.agentConnected && latestAgentVersion && d.agentVersion !== latestAgentVersion && (
@@ -187,7 +192,7 @@ export default memo(function DeviceTile({
         )}
 
         {/* 배터리 */}
-        <span className={`shrink-0 font-semibold tabular-nums ${TONE[batTone].text}`}>
+        <span className={`shrink-0 font-semibold tabular-nums ${online ? TONE[batTone].text : 'text-slate-500'}`}>
           {d.isCharging ? '⚡' : ''}
           {d.battery >= 0 ? `${d.battery}%` : '—'}
         </span>
@@ -198,7 +203,7 @@ export default memo(function DeviceTile({
             <span
               key={i}
               className={`${compact ? 'w-[2px]' : 'w-[2.5px]'} rounded-sm ${
-                i <= bars ? TONE[wTone].bar : 'bg-slate-700'
+                online && i <= bars ? TONE[wTone].bar : 'bg-slate-700'
               }`}
               style={{ height: compact ? 2 + i * 2 : 3 + i * 2.5 }}
             />

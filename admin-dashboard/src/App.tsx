@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CommandRequest, DeviceSnapshot } from '@protocol';
 import ApkDeployModal from './components/ApkDeployModal';
-import BulkControlBar, { type WebXrAppInfo } from './components/BulkControlBar';
+import BulkControlBar from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
 import DeviceTile from './components/DeviceTile';
 import EnvPresetModal, { type PresetsSnapshot, type WifiPresetItem } from './components/EnvPresetModal';
@@ -129,7 +129,7 @@ export default function App() {
     clearProvisionProgress,
   } = useQuestSocket();
   const { status: adbStatus, byIp: adbByIp, refresh: refreshAdb } = useAdbStatus(API_URL, connected);
-  const now = useNow();
+  const now = useNow(2000);
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [gridMirror, setGridMirror] = useState<boolean>(
@@ -163,9 +163,10 @@ export default function App() {
   const [hostWifiInfo, setHostWifiInfo] = useState<HostWifiInfo | null>(null);
   const [loadingHostWifi, setLoadingHostWifi] = useState(false);
   const [apps, setApps] = useState<InstalledApp[]>([]);
-  const [webXrApps, setWebXrApps] = useState<WebXrAppInfo[]>([]);
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   const [latestAgentVersion, setLatestAgentVersion] = useState<string>('');
+  const [serverVersion, setServerVersion] = useState<string>('');
+  const [serverCommit, setServerCommit] = useState<string>('');
   const [filter, setFilter] = useState<FilterMode>('all');
   const [sortMode, setSortMode] = useState<SortMode>(() =>
     readStorage<SortMode>(SORT_KEY, ['name', 'attention', 'battery'], 'name'),
@@ -179,7 +180,7 @@ export default function App() {
   const [streamQuality, setStreamQuality] = useState<StreamQuality>(() =>
     readStorage<StreamQuality>(STREAM_QUALITY_KEY, ['hotspot', 'standard', 'high'], 'hotspot'),
   );
-  const [showDetails, setShowDetails] = useState(false);
+  const [showDetails, setShowDetails] = useState(true);
   const [topCollapsed, setTopCollapsed] = useState<boolean>(
     () => readStorage<'on' | 'off'>(TOP_COLLAPSED_KEY, ['on', 'off'], 'off') === 'on',
   );
@@ -331,17 +332,15 @@ export default function App() {
         fetchedProfiles.current = false;
       });
     void fetch(`${API_URL}/api/health`)
-      .then((res) => (res.ok ? (res.json() as Promise<{ latestAgentVersion?: string }>) : null))
+      .then((res) =>
+        res.ok
+          ? (res.json() as Promise<{ latestAgentVersion?: string; serverVersion?: string; serverCommit?: string }>)
+          : null,
+      )
       .then((data) => {
         if (data?.latestAgentVersion) setLatestAgentVersion(data.latestAgentVersion);
-      })
-      .catch(() => {
-        /* ignore */
-      });
-    void fetch(`${API_URL}/api/webxr-apps`)
-      .then((res) => (res.ok ? (res.json() as Promise<{ apps?: WebXrAppInfo[] }>) : null))
-      .then((data) => {
-        if (Array.isArray(data?.apps)) setWebXrApps(data.apps);
+        if (data?.serverVersion) setServerVersion(data.serverVersion);
+        if (data?.serverCommit) setServerCommit(data.serverCommit);
       })
       .catch(() => {
         /* ignore */
@@ -1010,7 +1009,6 @@ export default function App() {
                     disabled={!connected}
                     gridMirror={gridMirror}
                     apps={apps}
-                    webXrApps={webXrApps}
                     onToggleGridMirror={toggleGridMirror}
                     onFetchApps={handleFetchApps}
                     onSend={send}
@@ -1038,12 +1036,21 @@ export default function App() {
                   />
                   {connected ? '연결됨' : '재연결…'}
                 </span>
+                {serverVersion && (
+                  <span
+                    className="rounded-full bg-slate-950/70 px-2 py-0.5 text-[11px] font-medium text-emerald-300 ring-1 ring-slate-800"
+                    title="PC 관제 서버 버전 (Git 커밋)"
+                  >
+                    관제 v{serverVersion}
+                    {serverCommit ? ` (${serverCommit})` : ''}
+                  </span>
+                )}
                 {latestAgentVersion && (
                   <span
                     className="rounded-full bg-slate-950/70 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-800"
-                    title="관제 서버가 보유한 최신 Agent APK 버전"
+                    title="관제 서버가 보유한 최신 Quest Agent APK 버전"
                   >
-                    v{latestAgentVersion}
+                    Agent v{latestAgentVersion}
                   </span>
                 )}
                 <button
@@ -1186,7 +1193,6 @@ export default function App() {
                 disabled={!connected}
                 gridMirror={gridMirror}
                 apps={apps}
-                webXrApps={webXrApps}
                 onToggleGridMirror={toggleGridMirror}
                 onFetchApps={handleFetchApps}
                 onSend={send}

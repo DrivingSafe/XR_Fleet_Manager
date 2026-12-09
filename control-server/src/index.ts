@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
@@ -430,7 +431,33 @@ function readLatestAgentVersion(): string {
   return '1.3.0';
 }
 
+function readServerVersion(): string {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8')) as { version?: string };
+    if (pkg.version) return pkg.version;
+  } catch {
+    /* ignore */
+  }
+  return '1.4.0';
+}
+
+function readGitCommit(): string {
+  try {
+    return execSync('git rev-parse --short HEAD', {
+      cwd: path.resolve(__dirname, '../..'),
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    })
+      .toString('utf8')
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
 const LATEST_AGENT_VERSION = readLatestAgentVersion();
+const SERVER_VERSION = readServerVersion();
+const SERVER_COMMIT = readGitCommit();
 
 app.get('/api/health', (_req, res) => {
   const devices = registry.list();
@@ -440,6 +467,8 @@ app.get('/api/health', (_req, res) => {
     online: devices.filter((d) => d.status === 'ONLINE').length,
     dashboards: dashboards.size,
     latestAgentVersion: LATEST_AGENT_VERSION,
+    serverVersion: SERVER_VERSION,
+    serverCommit: SERVER_COMMIT || undefined,
   });
 });
 
@@ -985,6 +1014,13 @@ app.post(
       autoDisableGuardian = body.params?.enabled === false;
     }
     const results = await router.dispatch(body);
+    if (body.action === 'SHUTDOWN_DEVICE' || body.action === 'REBOOT_DEVICE') {
+      for (const r of results) {
+        if (!r.success) continue;
+        registry.markOffline(r.serial);
+        adbMirror.stop(r.serial);
+      }
+    }
     // Quest 3 의 하드웨어 근접 센서도 무선 ADB 가 열려 있을 때 보조로 동기화 (실패해도 명령 결과에는 영향 없음)
     if (body.action === 'WAKE_UP' || body.action === 'SET_KEEP_AWAKE') {
       const shell =

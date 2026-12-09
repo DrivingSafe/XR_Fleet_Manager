@@ -125,7 +125,11 @@ export default function MirrorModal({
         <div className="flex items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <span className={`h-2.5 w-2.5 rounded-full ${d.status === 'ONLINE' ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+              <span
+  className={`h-2.5 w-2.5 rounded-full ${
+    d.status !== 'ONLINE' ? 'bg-rose-500' : d.screenOn === false ? 'bg-slate-500' : 'bg-emerald-400'
+  }`}
+/>
               <h2 className="text-base font-semibold text-slate-50">
                 {d.alias} · 실시간 화면 (단안 최적화)
               </h2>
