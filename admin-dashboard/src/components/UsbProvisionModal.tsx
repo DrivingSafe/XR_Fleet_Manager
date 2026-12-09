@@ -37,6 +37,8 @@ interface Props {
   batchProgress: BatchProvisionProgress | null;
   syncWifiEnabled: boolean;
   onToggleSyncWifi: (enabled: boolean) => void;
+  lockWifi: boolean;
+  onToggleLockWifi: (enabled: boolean) => void;
   wifiSsid: string;
   onChangeWifiSsid: (ssid: string) => void;
   wifiPassword: string;
@@ -73,6 +75,8 @@ export default function UsbProvisionModal({
   batchProgress,
   syncWifiEnabled,
   onToggleSyncWifi,
+  lockWifi,
+  onToggleLockWifi,
   wifiSsid,
   onChangeWifiSsid,
   wifiPassword,
@@ -438,6 +442,19 @@ export default function UsbProvisionModal({
                   📶 Wi-Fi만 변경
                 </button>
               </div>
+
+              <label className="flex cursor-pointer items-center gap-2 rounded-lg bg-slate-900/70 px-3 py-2 text-xs text-slate-200 ring-1 ring-slate-800">
+                <input
+                  type="checkbox"
+                  checked={lockWifi}
+                  onChange={(e) => onToggleLockWifi(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-emerald-400"
+                />
+                <span className="font-medium text-emerald-300">🔒 다른 저장된 Wi-Fi 삭제 (이 망에 강력 고정)</span>
+                <span className="text-[11px] text-slate-400">
+                  — 기기가 기존 사내망/다른 AP로 자동 이탈하지 않도록 다른 Wi-Fi 프로필을 정리합니다
+                </span>
+              </label>
             </div>
 
             {/* 카드 2: 선택 기기 등록 실행 & 결과 (마우스 동선 최소화 클러스터) */}
@@ -470,9 +487,10 @@ export default function UsbProvisionModal({
               >
                 {wifiWillSync ? (
                   <span>
-                    📶 <span className="font-medium text-emerald-300">Wi-Fi 동시 변경 ON</span> · 등록 시 기기 Wi-Fi가{' '}
-                    <span className="font-medium text-slate-50">&lsquo;{trimmedSsid}&rsquo;</span>(으)로 함께
-                    변경됩니다.
+                    📶 <span className="font-medium text-emerald-300">Wi-Fi 동시 변경 ON</span> ·{' '}
+                    {lockWifi
+                      ? `다른 저장된 Wi-Fi를 정리한 뒤 '${trimmedSsid}'에 고정 연결합니다.`
+                      : `등록 시 기기 Wi-Fi가 '${trimmedSsid}'(으)로 함께 변경됩니다.`}
                   </span>
                 ) : (
                   <span>

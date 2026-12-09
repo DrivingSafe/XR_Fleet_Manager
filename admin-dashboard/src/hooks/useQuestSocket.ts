@@ -31,6 +31,7 @@ export interface WifiProvisionInput {
   ssid: string;
   password?: string;
   security?: 'open' | 'wpa2' | 'wpa3';
+  lockWifi?: boolean;
 }
 
 export interface HostWifiInfo {

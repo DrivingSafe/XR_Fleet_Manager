@@ -63,6 +63,7 @@ export default function EnvPresetModal({
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [batchResults, setBatchResults] = useState<WifiBatchDeviceResult[] | null>(null);
+  const [lockWifi, setLockWifi] = useState(true);
 
   // Wi-Fi 추가/수정 폼
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -193,6 +194,7 @@ export default function EnvPresetModal({
           presetIds,
           mode,
           targets: targetSerials,
+          lockWifi,
         }),
       });
       const data = (await res.json()) as {
@@ -452,6 +454,20 @@ export default function EnvPresetModal({
               )}
             </div>
           </div>
+
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg bg-slate-900/70 px-3 py-2 text-xs text-slate-200 ring-1 ring-slate-800">
+            <input
+              type="checkbox"
+              checked={lockWifi}
+              disabled={busy}
+              onChange={(e) => setLockWifi(e.target.checked)}
+              className="h-3.5 w-3.5 rounded accent-emerald-400"
+            />
+            <span className="font-semibold text-emerald-300">🔒 전환·저장 시 다른 저장된 Wi-Fi 삭제 (지정 망에 강력 고정)</span>
+            <span className="text-[11px] text-slate-400">
+              — 기기가 사내 기존 망 등 다른 Wi-Fi로 자동 이동하는 현상을 차단합니다
+            </span>
+          </label>
 
           {/* 저장된 Wi-Fi 프리셋 카드 리스트 */}
           {wifiPresets.length === 0 ? (

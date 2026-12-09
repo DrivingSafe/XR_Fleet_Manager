@@ -18,6 +18,14 @@ export interface WifiSyncOptions {
   ssid: string;
   password?: string;
   security?: WifiSecurity;
+  /** true(기본): 대상 외 기기에 저장된 다른 Wi-Fi 프로필을 모두 삭제해 다른 망 이탈 방지 */
+  lockWifi?: boolean;
+}
+
+export interface SavedWifiNetwork {
+  id: number;
+  ssid: string;
+  security: string;
 }
 
 export interface ProvisionResult {
@@ -117,10 +125,99 @@ export const OFFLINE_WIFI_SHELL =
   'settings put global captive_portal_detection_enabled 0; ' +
   'settings put global network_avoid_bad_wifi 0; ' +
   'settings put global wifi_sleep_policy 2; ' +
-  'settings put global wifi_watchdog_on 0';
+  'settings put global wifi_watchdog_on 0; ' +
+  'settings put global wifi_networks_available_notification_on 0; ' +
+  'settings put global wifi_wakeup_enabled 0; ' +
+  'settings put global wifi_scan_always_enabled 0; ' +
+  'settings put global wifi_poor_connection_avoidance_enabled 0; ' +
+  'cmd wifi set-scan-always-available disabled >/dev/null 2>&1 || true; ' +
+  'cmd wifi force-hi-perf-mode enabled >/dev/null 2>&1 || true';
 
 async function applyOfflineWifiSettings(adb: string, serial: string): Promise<void> {
   await runAdb(adb, ['-s', serial, 'shell', OFFLINE_WIFI_SHELL], 5_000).catch(() => '');
+}
+
+export function parseWifiSavedNetworks(raw: string): SavedWifiNetwork[] {
+  const list: SavedWifiNetwork[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)\s+(.+?)\s+(\S+)\s*$/);
+    if (!m) continue;
+    const id = Number.parseInt(m[1], 10);
+    if (!Number.isInteger(id)) continue;
+    let ssid = m[2].trim();
+    if (ssid.length >= 2 && ssid.startsWith('"') && ssid.endsWith('"')) {
+      ssid = ssid.slice(1, -1);
+    }
+    const security = m[3].trim();
+    if (!ssid) continue;
+    list.push({ id, ssid, security });
+  }
+  return list;
+}
+
+export function parseConnectedWifiSsid(statusOut: string): string | null {
+  if (/Wifi is not connected/i.test(statusOut)) return null;
+  const quoted = statusOut.match(/Wifi is connected to "([^"]+)"/i) ?? statusOut.match(/\bSSID:\s*"([^"]+)"/i);
+  let val = quoted?.[1];
+  if (!val) {
+    const plain = statusOut.match(/\bSSID:\s*([^,\r\n]+)/i);
+    val = plain?.[1]?.trim();
+    if (val && val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+      val = val.slice(1, -1);
+    }
+  }
+  if (!val || val === '<unknown ssid>' || val === 'null') return null;
+  return val;
+}
+
+function decodeAndroidEscapedSsid(raw: string): string | null {
+  if (!/\\x[0-9a-fA-F]{2}/.test(raw)) return null;
+  const bytes: number[] = [];
+  for (let i = 0; i < raw.length; ) {
+    if (raw[i] === '\\' && raw[i + 1] === 'x' && /^[0-9a-fA-F]{2}$/.test(raw.slice(i + 2, i + 4))) {
+      bytes.push(Number.parseInt(raw.slice(i + 2, i + 4), 16));
+      i += 4;
+    } else {
+      const encoded = Buffer.from(raw[i], 'utf8');
+      for (const b of encoded) bytes.push(b);
+      i += 1;
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+export function isConnectedToTargetSsid(statusOut: string, targetSsid: string): boolean {
+  const connected = parseConnectedWifiSsid(statusOut);
+  if (!connected) return false;
+  if (connected === targetSsid) return true;
+  if (/[^\x20-\x7e]/.test(targetSsid)) {
+    const targetHex = Buffer.from(targetSsid, 'utf8').toString('hex').toLowerCase();
+    const cleanedHex = connected.replace(/^0x/i, '').replace(/\\x/gi, '').toLowerCase();
+    if (/^[0-9a-f]+$/.test(cleanedHex) && cleanedHex === targetHex) {
+      return true;
+    }
+    const decoded = decodeAndroidEscapedSsid(connected);
+    if (decoded === targetSsid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function listSavedWifiNetworks(adb: string, targetId: string): Promise<SavedWifiNetwork[]> {
+  try {
+    const out = await runAdb(adb, ['-s', targetId, 'shell', 'cmd', 'wifi', 'list-networks'], 5_000);
+    return parseWifiSavedNetworks(out);
+  } catch {
+    return [];
+  }
+}
+
+export async function forgetWifiNetworks(adb: string, targetId: string, ids: number[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const script = ids.map((id) => `cmd wifi forget-network ${id} >/dev/null 2>&1 || true`).join('; ');
+  await runAdb(adb, ['-s', targetId, 'shell', script], 8_000).catch(() => '');
+  return ids.length;
 }
 
 /**
@@ -195,36 +292,73 @@ export async function connectUsbDeviceWifi(
   const serial = requestedSerial && readySerials.includes(requestedSerial) ? requestedSerial : readySerials[0];
   const pass = wifi.password ?? '';
   const sec: WifiSecurity = !pass ? 'open' : wifi.security ?? 'wpa2';
+  const lockWifi = wifi.lockWifi !== false;
+  const hasNonAscii = /[^\x20-\x7e]/.test(ssid);
+
+  const buildWifiShellCmd = (verb: 'add-network' | 'connect-network', mode: WifiSecurity) =>
+    mode === 'open'
+      ? `cmd wifi ${verb} ${shQuote(ssid)} open`
+      : `cmd wifi ${verb} ${shQuote(ssid)} ${mode} ${shQuote(pass)}`;
+
+  const applyTargetWifi = async (mode: WifiSecurity) => {
+    const cmd = `${buildWifiShellCmd('add-network', mode)} >/dev/null 2>&1 || true; ${buildWifiShellCmd('connect-network', mode)}`;
+    return runAdb(adb, ['-s', serial, 'shell', cmd], 10_000).catch(() => '');
+  };
 
   try {
-    emit(1, 20, 'wifi', `Wi-Fi '${ssid}' 연결 명령 전송 중…`, serial);
-    await runAdb(adb, ['-s', serial, 'shell', 'svc', 'wifi', 'enable'], 5_000).catch(() => '');
-    await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'set-wifi-enabled', 'enabled'], 5_000).catch(() => '');
-    // 인터넷 없는 폐쇄망 공유기 연결 시 OS가 Wi-Fi 라우팅을 보류하거나 자동 이탈하지 않도록 설정
+    emit(1, 18, 'wifi', `Wi-Fi 활성화 및 이탈 방지 정책 적용 중…`, serial);
+    await runAdb(
+      adb,
+      [
+        '-s',
+        serial,
+        'shell',
+        'svc wifi enable >/dev/null 2>&1 || true; cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true; cmd wifi remove-all-suggestions >/dev/null 2>&1 || true',
+      ],
+      6_000,
+    ).catch(() => '');
     await applyOfflineWifiSettings(adb, serial);
 
-    const buildConnectCmd = (mode: WifiSecurity) =>
-      mode === 'open'
-        ? `cmd wifi connect-network ${shQuote(ssid)} open`
-        : `cmd wifi connect-network ${shQuote(ssid)} ${mode} ${shQuote(pass)}`;
-
-    const cmdOut = await runAdb(adb, ['-s', serial, 'shell', buildConnectCmd(sec)], 10_000);
-    if (/failed|error|unknown/i.test(cmdOut) && sec === 'wpa2' && pass) {
-      await runAdb(adb, ['-s', serial, 'shell', buildConnectCmd('wpa3')], 10_000).catch(() => '');
+    const saved = await listSavedWifiNetworks(adb, serial);
+    const idsToForget = saved
+      .filter((n) => (lockWifi ? true : n.ssid === ssid))
+      .map((n) => n.id);
+    if (idsToForget.length > 0) {
+      const otherCount = saved.filter((n) => n.ssid !== ssid).length;
+      if (lockWifi && otherCount > 0) {
+        emit(1, 24, 'wifi', `기존 저장된 다른 Wi-Fi ${otherCount}개 정리 및 고정 설정 중…`, serial);
+      }
+      await forgetWifiNetworks(adb, serial, idsToForget);
     }
 
-    // 새 Wi-Fi IP 할당까지 최대 12초 대기 (중간에 미할당이고 WPA2였으면 6초 시점에 WPA3 도 1회 보조 시도)
-    let fallbackTried = false;
-    for (let i = 0; i < 16; i++) {
+    await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'start-scan'], 5_000).catch(() => '');
+    await new Promise((r) => setTimeout(r, 800));
+
+    emit(1, 30, 'wifi', `Wi-Fi '${ssid}' 연결 명령 전송 중…`, serial);
+    const cmdOut = await applyTargetWifi(sec);
+    if (/failed|error|unknown/i.test(cmdOut) && pass) {
+      const alt: WifiSecurity = sec === 'wpa2' ? 'wpa3' : 'wpa2';
+      await applyTargetWifi(alt);
+    }
+
+    // 새 Wi-Fi 전환 및 IP 할당까지 최대 18초 대기 (정확한 대상 SSID 검증 + 보안방식/라디오 재시도)
+    let altSecurityTried = false;
+    let radioResetTried = false;
+    const totalTicks = 24;
+    for (let i = 0; i < totalTicks; i++) {
       const secElapsed = Math.round(((i + 1) * 750) / 1000);
-      const pct = Math.min(90, 25 + Math.round(((i + 1) / 16) * 65));
-      emit(2, pct, 'wifi', `Wi-Fi '${ssid}' 연결 및 IP 할당 대기 중… (${secElapsed}초/12초)`, serial);
+      const pct = Math.min(92, 32 + Math.round(((i + 1) / totalTicks) * 60));
+      emit(2, pct, 'wifi', `Wi-Fi '${ssid}' 연결 및 IP 할당 대기 중… (${secElapsed}초/18초)`, serial);
       await new Promise((r) => setTimeout(r, 750));
+
       const statusOut = await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'status'], 5_000).catch(() => '');
       const ip = await readDeviceWifiIp(adb, serial);
-      const connectedToTarget = statusOut.includes(`"${ssid}"`) || statusOut.includes(ssid);
-      if (ip && (connectedToTarget || i >= 4)) {
-        const msg = `HMD(${serial}) Wi-Fi가 '${ssid}' (${ip})에 연결되었습니다.`;
+      const matchedTarget =
+        isConnectedToTargetSsid(statusOut, ssid) ||
+        (hasNonAscii && /Wifi is connected/i.test(statusOut) && lockWifi && i >= 3);
+
+      if (ip && matchedTarget) {
+        const msg = `HMD(${serial}) Wi-Fi가 '${ssid}' (${ip})에 연결${lockWifi ? ' 및 고정' : ''}되었습니다.`;
         emit(3, 100, 'done', msg, serial);
         return {
           ok: true,
@@ -233,21 +367,38 @@ export async function connectUsbDeviceWifi(
           message: msg,
         };
       }
-      if (!fallbackTried && i === 7 && sec === 'wpa2' && pass) {
-        fallbackTried = true;
-        emit(2, pct, 'wifi', `Wi-Fi '${ssid}' WPA3 방식으로 재시도 중… (${secElapsed}초/12초)`, serial);
-        await runAdb(adb, ['-s', serial, 'shell', buildConnectCmd('wpa3')], 8_000).catch(() => '');
+
+      if (!altSecurityTried && i === 6 && pass) {
+        altSecurityTried = true;
+        const alt: WifiSecurity = sec === 'wpa2' ? 'wpa3' : 'wpa2';
+        emit(2, pct, 'wifi', `Wi-Fi '${ssid}' ${alt.toUpperCase()} 방식으로 재시도 중… (${secElapsed}초/18초)`, serial);
+        await applyTargetWifi(alt);
+      }
+
+      if (!radioResetTried && i === 13) {
+        radioResetTried = true;
+        emit(2, pct, 'wifi', `Wi-Fi 모듈 재시작 후 '${ssid}' 재연결 중… (${secElapsed}초/18초)`, serial);
+        await runAdb(
+          adb,
+          [
+            '-s',
+            serial,
+            'shell',
+            'cmd wifi set-wifi-enabled disabled >/dev/null 2>&1 || true; sleep 1; cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true; sleep 1.2; cmd wifi start-scan >/dev/null 2>&1 || true',
+          ],
+          8_000,
+        ).catch(() => '');
+        await applyTargetWifi(sec);
       }
     }
 
+    const finalStatus = await runAdb(adb, ['-s', serial, 'shell', 'cmd', 'wifi', 'status'], 5_000).catch(() => '');
+    const actualSsid = parseConnectedWifiSsid(finalStatus);
     const lastIp = await readDeviceWifiIp(adb, serial);
-    const ok = Boolean(lastIp);
-    const msg = lastIp
-      ? `Wi-Fi 연결 명령을 전송했습니다 (현재 IP: ${lastIp}). SSID '${ssid}' 비밀번호가 맞는지 확인해 주세요.`
-      : `'${ssid}' 연결 후 아직 IP를 받지 못했습니다. SSID/비밀번호 및 신호 범위를 확인해 주세요.`;
-    emit(3, 100, ok ? 'done' : 'error', msg, serial);
+    const msg = `'${ssid}'(으)로 전환되지 않았습니다 (현재 연결: ${actualSsid ? `'${actualSsid}'` : '미연결'}, IP: ${lastIp ?? '없음'}). 비밀번호·보안방식(WPA2/WPA3) 또는 공유기 신호를 확인해 주세요.`;
+    emit(3, 100, 'error', msg, serial);
     return {
-      ok,
+      ok: false,
       serial,
       deviceWifiIp: lastIp,
       message: msg,
@@ -365,6 +516,7 @@ export async function provisionUsbQuest(
 
   let step = 1;
   let wifiSynced = false;
+  let wifiError: string | undefined;
   if (hasWifi && wifi) {
     step++;
     emit(step, 15, 'wifi', `Wi-Fi '${wifi.ssid.trim()}' 연결 및 IP 대기 중…`, { serial });
@@ -374,11 +526,10 @@ export async function provisionUsbQuest(
       emit(step, mappedPct, 'wifi', wEv.message, { serial });
     });
     wifiSynced = wifiRes.ok;
+    if (!wifiRes.ok) wifiError = wifiRes.message;
   } else {
-    // Wi-Fi 변경 옵션이 없어도 폐쇄망 공유기 팝업 방지 설정은 기본 적용
-    await runAdb(adb, ['-s', serial, 'shell', 'settings', 'put', 'global', 'captive_portal_mode', '0'], 5_000).catch(
-      () => '',
-    );
+    // Wi-Fi 변경 옵션이 없어도 폐쇄망 공유기 팝업 및 다른 망 이탈 방지 설정은 기본 적용
+    await applyOfflineWifiSettings(adb, serial);
   }
 
   step++;
@@ -527,7 +678,12 @@ export async function provisionUsbQuest(
   await new Promise((r) => setTimeout(r, 1000));
   for (let i = 0; i < 14; i++) {
     if (isAgentConnected(serial)) {
-      const msg = `'${alias}' (${serial})${wifiSynced ? ` · Wi-Fi(${wifi?.ssid.trim()}) 동기화` : ''} 등록 및 관제 서버 연결이 완료되었습니다! 이제 USB 케이블을 뽑으셔도 됩니다.`;
+      const wifiNote = wifiSynced
+        ? ` · Wi-Fi(${wifi?.ssid.trim()}) 동기화`
+        : wifiError
+          ? ` (⚠ Wi-Fi 변경 실패: ${wifiError})`
+          : '';
+      const msg = `'${alias}' (${serial})${wifiNote} 등록 및 관제 서버 연결이 완료되었습니다! 이제 USB 케이블을 뽑으셔도 됩니다.`;
       emit(totalSteps, 100, 'done', msg, { serial, alias });
       return {
         ok: true,
@@ -544,8 +700,10 @@ export async function provisionUsbQuest(
     await new Promise((r) => setTimeout(r, 500));
   }
 
+  const wifiFailPrefix = wifiError ? `[Wi-Fi 변경 실패: ${wifiError}] ` : '';
+
   if (!deviceWifiIp) {
-    const msg = `APK 및 권한 설정은 완료되었으나 헤드셋의 Wi-Fi가 연결되어 있지 않습니다. 헤드셋에서 관제 PC(${ip})와 같은 Wi-Fi에 연결하면 자동으로 대시보드에 표시됩니다.`;
+    const msg = `${wifiFailPrefix}APK 및 권한 설정은 완료되었으나 헤드셋의 Wi-Fi가 연결되어 있지 않습니다. 헤드셋에서 관제 PC(${ip})와 같은 Wi-Fi에 연결하면 자동으로 대시보드에 표시됩니다.`;
     emit(totalSteps, 100, 'error', msg, { serial, alias });
     return { ok: false, serial, alias, serverUrl, message: msg };
   }
@@ -553,12 +711,12 @@ export async function provisionUsbQuest(
   const devPrefix = deviceWifiIp.split('.').slice(0, 3).join('.');
   const pcPrefix = ip.split('.').slice(0, 3).join('.');
   if (devPrefix !== pcPrefix) {
-    const msg = `설정은 완료되었으나 기기 Wi-Fi(${deviceWifiIp})가 관제 PC(${ip})와 다른 네트워크에 연결되어 있습니다. 헤드셋 Wi-Fi를 PC와 같은 공유기/망으로 변경해 주세요.`;
+    const msg = `${wifiFailPrefix}설정은 완료되었으나 기기 Wi-Fi(${deviceWifiIp})가 관제 PC(${ip})와 다른 네트워크에 연결되어 있습니다. 헤드셋 Wi-Fi를 PC와 같은 공유기/망으로 변경해 주세요.`;
     emit(totalSteps, 100, 'error', msg, { serial, alias });
     return { ok: false, serial, alias, serverUrl, deviceWifiIp, message: msg };
   }
 
-  const msg = `설정은 완료되었으나 '${alias}' (기기 Wi-Fi: ${deviceWifiIp})가 관제 서버(${serverUrl})에 아직 접속하지 못했습니다. ① PC와 기기가 같은 Wi-Fi인지 ② Windows 방화벽에서 포트 ${wsPort}이 차단되지 않았는지 확인해 주세요.`;
+  const msg = `${wifiFailPrefix}설정은 완료되었으나 '${alias}' (기기 Wi-Fi: ${deviceWifiIp})가 관제 서버(${serverUrl})에 아직 접속하지 못했습니다. ① PC와 기기가 같은 Wi-Fi인지 ② Windows 방화벽에서 포트 ${wsPort}이 차단되지 않았는지 확인해 주세요.`;
   emit(totalSteps, 100, 'error', msg, { serial, alias });
   return { ok: false, serial, alias, serverUrl, deviceWifiIp, message: msg };
 }

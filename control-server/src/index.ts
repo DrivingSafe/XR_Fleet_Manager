@@ -519,7 +519,8 @@ function parseWifiOptions(raw: unknown): WifiSyncOptions | undefined {
   const password = typeof obj.password === 'string' ? obj.password : '';
   const sec = obj.security;
   const security: WifiSecurity = sec === 'open' || sec === 'wpa3' ? sec : 'wpa2';
-  return { ssid, password, security };
+  const lockWifi = obj.lockWifi === false ? false : true;
+  return { ssid, password, security, lockWifi };
 }
 
 app.get(
@@ -632,6 +633,7 @@ app.post(
         devices: registry.list(),
         selectedSerials,
         serverHistoryUrls: snap.allKnownServerUrls,
+        lockWifi: req.body?.lockWifi !== false,
         log,
       });
       res.status(summary.succeeded > 0 ? 200 : 400).json(summary);

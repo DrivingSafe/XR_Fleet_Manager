@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
-    "test": "tsx --test src/test/router.test.ts src/test/profiles.test.ts",
+    "test": "tsx --test src/test/router.test.ts src/test/profiles.test.ts src/test/wifi.test.ts",
     "fake-agents": "tsx src/dev/fakeAgent.ts"
   },
   "dependencies": {

@@ -7,7 +7,16 @@ import { promisify } from 'node:util';
 import type { DeviceSnapshot } from '../types/protocol';
 import { resolveAdbBin } from './AdbBackupExecutor';
 import type { WifiSecurity } from './HostWifi';
-import { listLanIps, OFFLINE_WIFI_SHELL, shQuote, type WifiSyncOptions } from './UsbProvisioner';
+import {
+  connectUsbDeviceWifi,
+  forgetWifiNetworks,
+  listLanIps,
+  listSavedWifiNetworks,
+  OFFLINE_WIFI_SHELL,
+  parseConnectedWifiSsid,
+  shQuote,
+  type WifiSyncOptions,
+} from './UsbProvisioner';
 
 const execFileAsync = promisify(execFile);
 
@@ -341,8 +350,10 @@ export async function applyWifiBatch(opts: {
   devices: DeviceSnapshot[];
   selectedSerials?: string[];
   serverHistoryUrls?: string[];
+  lockWifi?: boolean;
   log?: (msg: string) => void;
 }): Promise<WifiBatchSummary> {
+  const lockWifi = opts.lockWifi !== false;
   const log = opts.log ?? (() => undefined);
   const validWifis = opts.wifiList.filter((w) => w.ssid.trim().length > 0);
   if (validWifis.length === 0) {
@@ -493,10 +504,11 @@ export async function applyWifiBatch(opts: {
         const saveCmds: string[] = [
           'svc wifi enable >/dev/null 2>&1 || true',
           'cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true',
+          'cmd wifi remove-all-suggestions >/dev/null 2>&1 || true',
           OFFLINE_WIFI_SHELL,
         ];
         for (const w of validWifis) {
-          saveCmds.push(`${buildWifiShellCmd('add-network', w)} || true`);
+          saveCmds.push(`${buildWifiShellCmd('add-network', w)} >/dev/null 2>&1 || true`);
           if (w.password && (w.security ?? 'wpa2') === 'wpa2') {
             saveCmds.push(`${buildWifiShellCmd('add-network', { ...w, security: 'wpa3' })} >/dev/null 2>&1 || true`);
           }
@@ -504,6 +516,21 @@ export async function applyWifiBatch(opts: {
         await runAdb(adb, ['-s', targetId, 'shell', saveCmds.join('; ')], 12_000);
 
         if (opts.mode === 'save_only') {
+          if (lockWifi) {
+            const allowedSsids = new Set(validWifis.map((w) => w.ssid.trim()));
+            const saved = await listSavedWifiNetworks(adb, targetId);
+            let activeSsid: string | null = null;
+            if (transport === 'WIFI_ADB') {
+              const st = await runAdb(adb, ['-s', targetId, 'shell', 'cmd', 'wifi', 'status'], 5_000).catch(() => '');
+              activeSsid = parseConnectedWifiSsid(st);
+            }
+            const strayIds = saved
+              .filter((n) => !allowedSsids.has(n.ssid) && (transport !== 'WIFI_ADB' || n.ssid !== activeSsid))
+              .map((n) => n.id);
+            if (strayIds.length > 0) {
+              await forgetWifiNetworks(adb, targetId, strayIds);
+            }
+          }
           log(`[wifi-preset] saved ${validWifis.length} Wi-Fi network(s) on ${alias} (${transport})`);
           return {
             serial,
@@ -516,54 +543,54 @@ export async function applyWifiBatch(opts: {
         }
 
         const primary = validWifis[0];
+
+        if (transport === 'USB') {
+          const res = await connectUsbDeviceWifi({ ...primary, lockWifi }, targetId);
+          return {
+            serial,
+            alias,
+            transport,
+            targetId,
+            success: res.ok,
+            deviceWifiIp: res.deviceWifiIp,
+            message: res.message,
+          };
+        }
+
+        const saved = await listSavedWifiNetworks(adb, targetId);
+        const primaryAdd = buildWifiShellCmd('add-network', primary);
+        const primaryAddAlt =
+          primary.password && (primary.security ?? 'wpa2') === 'wpa2'
+            ? buildWifiShellCmd('add-network', { ...primary, security: 'wpa3' })
+            : null;
         const primaryConnect = buildWifiShellCmd('connect-network', primary);
         const wpa3Fallback =
           primary.password && (primary.security ?? 'wpa2') === 'wpa2'
             ? buildWifiShellCmd('connect-network', { ...primary, security: 'wpa3' })
             : null;
 
-        if (transport === 'WIFI_ADB') {
-          // 무선 ADB에서 즉시 망을 바꾸면 소켓이 끊겨 타임아웃되므로 0.4초 뒤 백그라운드 전환
-          const bgSwitch = wpa3Fallback
-            ? `nohup sh -c 'sleep 0.4; ${primaryConnect} || ${wpa3Fallback}' >/dev/null 2>&1 &`
-            : `nohup sh -c 'sleep 0.4; ${primaryConnect}' >/dev/null 2>&1 &`;
-          await runAdb(adb, ['-s', targetId, 'shell', bgSwitch], 6_000);
-          log(`[wifi-preset] switching ${alias} via WIFI_ADB → '${primary.ssid}'`);
-          return {
-            serial,
-            alias,
-            transport,
-            targetId,
-            success: true,
-            message: `'${primary.ssid}' 전환 명령 전송 완료 (무선 재접속 대기)`,
-          };
+        // 무선 ADB에서 즉시 망을 바꾸거나 현재 망을 forget 하면 소켓이 끊겨 타임아웃되므로,
+        // 단일 nohup 백그라운드 스크립트 안에서 기존 망 정리 → 스캔 → 새 망 연결을 순차 실행한다.
+        const innerSteps: string[] = ['sleep 0.4'];
+        const idsToForget = saved.filter((n) => (lockWifi ? true : n.ssid === primary.ssid)).map((n) => n.id);
+        for (const id of idsToForget) {
+          innerSteps.push(`cmd wifi forget-network ${id} >/dev/null 2>&1 || true`);
         }
+        innerSteps.push('cmd wifi start-scan >/dev/null 2>&1 || true', 'sleep 0.6');
+        innerSteps.push(`${primaryAdd} >/dev/null 2>&1 || true`);
+        if (primaryAddAlt) innerSteps.push(`${primaryAddAlt} >/dev/null 2>&1 || true`);
+        innerSteps.push(wpa3Fallback ? `${primaryConnect} || ${wpa3Fallback}` : primaryConnect);
 
-        // USB 연결 기기는 즉시 전환 후 새 IP 할당 여부까지 확인
-        const out = await runAdb(adb, ['-s', targetId, 'shell', primaryConnect], 10_000).catch(() => '');
-        if (/failed|error/i.test(out) && wpa3Fallback) {
-          await runAdb(adb, ['-s', targetId, 'shell', wpa3Fallback], 10_000).catch(() => '');
-        }
-        let newIp: string | undefined;
-        for (let i = 0; i < 10; i++) {
-          await new Promise((r) => setTimeout(r, 700));
-          const ipOut = await runAdb(adb, ['-s', targetId, 'shell', 'ip', '-4', 'addr', 'show', 'wlan0'], 4_000).catch(
-            () => '',
-          );
-          const m = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)/);
-          if (m?.[1]) {
-            newIp = m[1];
-            break;
-          }
-        }
+        const bgSwitch = `nohup sh -c ${shQuote(innerSteps.join('; '))} >/dev/null 2>&1 &`;
+        await runAdb(adb, ['-s', targetId, 'shell', bgSwitch], 6_000);
+        log(`[wifi-preset] switching ${alias} via WIFI_ADB → '${primary.ssid}' (lockWifi=${lockWifi})`);
         return {
           serial,
           alias,
           transport,
           targetId,
           success: true,
-          deviceWifiIp: newIp,
-          message: newIp ? `'${primary.ssid}' 연결 완료 (${newIp})` : `'${primary.ssid}' 전환 요청됨`,
+          message: `'${primary.ssid}' 전환${lockWifi ? ' 및 고정' : ''} 명령 전송 완료 (무선 재접속 대기)`,
         };
       } catch (e) {
         return {

@@ -149,6 +149,7 @@ export default function App() {
   const [provisionStartedAt, setProvisionStartedAt] = useState<number | null>(null);
   const [batchProgress, setBatchProgress] = useState<BatchProvisionProgress | null>(null);
   const [syncWifiEnabled, setSyncWifiEnabled] = useState(true);
+  const [lockWifi, setLockWifi] = useState(true);
   const [wifiSsid, setWifiSsid] = useState(() => {
     try {
       return window.localStorage.getItem('questmdm.wifiSsid') ?? '';
@@ -601,6 +602,7 @@ export default function App() {
       ssid: clean,
       password: wifiPassword,
       security: wifiPassword ? wifiSecurity : 'open',
+      lockWifi,
     };
   };
 
@@ -1465,6 +1467,8 @@ export default function App() {
           batchProgress={batchProgress}
           syncWifiEnabled={syncWifiEnabled}
           onToggleSyncWifi={setSyncWifiEnabled}
+          lockWifi={lockWifi}
+          onToggleLockWifi={setLockWifi}
           wifiSsid={wifiSsid}
           onChangeWifiSsid={setWifiSsid}
           wifiPassword={wifiPassword}
