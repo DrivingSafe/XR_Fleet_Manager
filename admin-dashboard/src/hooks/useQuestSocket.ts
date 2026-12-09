@@ -65,7 +65,7 @@ export interface QuestSocket {
   lastRun: CommandRun | null;
   /** HTTP 오류 (서버 다운, 400/404 등) */
   error: string | null;
-  sendCommand: (req: CommandRequest) => Promise<void>;
+  sendCommand: (req: CommandRequest, opts?: { background?: boolean }) => Promise<void>;
   fetchInstalledApps: (serial: string) => Promise<InstalledApp[]>;
   provisionUsb: (alias?: string, serial?: string, wifi?: WifiProvisionInput) => Promise<ProvisionResult>;
   syncUsbWifi: (wifi: WifiProvisionInput, serial?: string) => Promise<ProvisionResult>;
@@ -92,6 +92,7 @@ export function useQuestSocket(): QuestSocket {
   const [lastRun, setLastRun] = useState<CommandRun | null>(null);
   const [error, setError] = useState<string | null>(null);
   const attempt = useRef(0);
+  const fgInFlightRef = useRef(0);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -164,8 +165,12 @@ export function useQuestSocket(): QuestSocket {
     };
   }, [frameStore]);
 
-  const sendCommand = useCallback(async (req: CommandRequest) => {
-    setBusy(true);
+  const sendCommand = useCallback(async (req: CommandRequest, opts?: { background?: boolean }) => {
+    const isBackground = opts?.background === true;
+    if (!isBackground) {
+      fgInFlightRef.current += 1;
+      setBusy(true);
+    }
     setError(null);
     try {
       const res = await fetch(`${API_URL}/api/commands`, {
@@ -179,7 +184,10 @@ export function useQuestSocket(): QuestSocket {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      if (!isBackground) {
+        fgInFlightRef.current = Math.max(0, fgInFlightRef.current - 1);
+        if (fgInFlightRef.current === 0) setBusy(false);
+      }
     }
   }, []);
 

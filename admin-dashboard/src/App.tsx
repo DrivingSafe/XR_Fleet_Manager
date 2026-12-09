@@ -5,12 +5,12 @@ import BulkControlBar, { type WebXrAppInfo } from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
 import DeviceTile from './components/DeviceTile';
 import EnvPresetModal, { type PresetsSnapshot, type WifiPresetItem } from './components/EnvPresetModal';
-import type { FrameViewMode } from './components/FrameView';
 import GridControl from './components/GridControl';
 import GroupSection from './components/GroupSection';
 import KpiBar from './components/KpiBar';
 import MirrorModal from './components/MirrorModal';
 import ResultsPanel from './components/ResultsPanel';
+import UsbProvisionModal from './components/UsbProvisionModal';
 import WirelessAdbPanel from './components/WirelessAdbPanel';
 import { useAdbStatus } from './hooks/useAdbStatus';
 import {
@@ -58,7 +58,6 @@ const VIEW_KEY = 'questmdm.viewMode';
 const SORT_KEY = 'questmdm.sortMode';
 const THEME_KEY = 'questmdm.theme';
 const MIRROR_KEY = 'questmdm.gridMirror';
-const FRAME_MODE_KEY = 'questmdm.frameMode';
 const STREAM_QUALITY_KEY = 'questmdm.streamQuality';
 const TOP_COLLAPSED_KEY = 'questmdm.topCollapsed';
 const FOCUS_MODE_KEY = 'questmdm.focusMode';
@@ -92,10 +91,6 @@ function writeStorage(key: string, value: string): void {
   } catch {
     /* ignore */
   }
-}
-
-function isStereoFrameMode(m: FrameViewMode): boolean {
-  return m === 'blend' || m === 'sbs';
 }
 
 function useNow(intervalMs = 5000): number {
@@ -175,9 +170,6 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() =>
     readStorage<ThemeMode>(THEME_KEY, ['navy', 'light', 'dark'], 'navy'),
   );
-  const [frameMode, setFrameMode] = useState<FrameViewMode>(() =>
-    readStorage<FrameViewMode>(FRAME_MODE_KEY, ['crop', 'blend', 'mono', 'sbs'], 'crop'),
-  );
   const [streamQuality, setStreamQuality] = useState<StreamQuality>(() =>
     readStorage<StreamQuality>(STREAM_QUALITY_KEY, ['hotspot', 'standard', 'high'], 'hotspot'),
   );
@@ -222,10 +214,6 @@ export default function App() {
   useEffect(() => {
     writeStorage(MIRROR_KEY, gridMirror ? 'on' : 'off');
   }, [gridMirror]);
-
-  useEffect(() => {
-    writeStorage(FRAME_MODE_KEY, frameMode);
-  }, [frameMode]);
 
   useEffect(() => {
     writeStorage(STREAM_QUALITY_KEY, streamQuality);
@@ -308,9 +296,9 @@ export default function App() {
     void sendCommand({
       target: 'ALL',
       action: 'SET_MIRROR',
-      params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: isStereoFrameMode(frameMode) },
+      params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false },
     });
-  }, [connected, gridMirror, devices, sendCommand, streamQuality, frameMode]);
+  }, [connected, gridMirror, devices, sendCommand, streamQuality]);
 
   // 목록에서 사라진 기기가 선택에 남지 않도록 정리
   useEffect(() => {
@@ -405,36 +393,25 @@ export default function App() {
   const targetCount = selected.size > 0 ? selected.size : devices.length;
   const targetLabel = selected.size > 0 ? '선택 기기' : '전체 기기';
 
-  const send = (req: Omit<CommandRequest, 'target'>) =>
-    void sendCommand({ ...req, target: selected.size > 0 ? [...selected] : 'ALL' });
-
-  const changeFrameMode = (next: FrameViewMode) => {
-    const prevStereo = isStereoFrameMode(frameMode);
-    const nextStereo = isStereoFrameMode(next);
-    setFrameMode(next);
-    if (prevStereo !== nextStereo && gridMirror && !inspectSerial) {
-      void sendCommand({
-        target: 'ALL',
-        action: 'SET_MIRROR',
-        params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: nextStereo },
-      });
-    }
-  };
+  const send = useCallback(
+    (req: Omit<CommandRequest, 'target'>, opts?: { background?: boolean }) =>
+      void sendCommand({ ...req, target: selected.size > 0 ? [...selected] : 'ALL' }, opts),
+    [sendCommand, selected],
+  );
 
   const changeStreamQuality = (next: StreamQuality) => {
     setStreamQuality(next);
-    const stereo = isStereoFrameMode(frameMode);
     if (inspectSerial) {
       void sendCommand({
         target: inspectSerial,
         action: 'SET_MIRROR',
-        params: { ...INSPECT_MIRROR_PRESETS[next], stereo },
+        params: { ...INSPECT_MIRROR_PRESETS[next], stereo: false },
       });
     } else if (gridMirror) {
       void sendCommand({
         target: 'ALL',
         action: 'SET_MIRROR',
-        params: { ...GRID_MIRROR_PRESETS[next], stereo },
+        params: { ...GRID_MIRROR_PRESETS[next], stereo: false },
       });
     }
   };
@@ -445,7 +422,7 @@ export default function App() {
     if (!next) clearFrames();
     send({
       action: 'SET_MIRROR',
-      params: next ? { ...GRID_MIRROR_PRESETS[streamQuality], stereo: isStereoFrameMode(frameMode) } : { enabled: false },
+      params: next ? { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false } : { enabled: false },
     });
   };
 
@@ -462,7 +439,7 @@ export default function App() {
     void sendCommand({
       target: serial,
       action: 'SET_MIRROR',
-      params: { ...INSPECT_MIRROR_PRESETS[streamQuality], stereo: isStereoFrameMode(frameMode) },
+      params: { ...INSPECT_MIRROR_PRESETS[streamQuality], stereo: false },
     });
   };
 
@@ -475,7 +452,7 @@ export default function App() {
       void sendCommand({
         target: 'ALL',
         action: 'SET_MIRROR',
-        params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: isStereoFrameMode(frameMode) },
+        params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false },
       });
     } else {
       void sendCommand({
@@ -577,14 +554,16 @@ export default function App() {
   }, [actionableUsbDevices, deviceMap]);
 
   useEffect(() => {
-    const pool = actionableUsbDevices.length > 0 ? actionableUsbDevices : readyUsbDevices;
+    const pool = readyUsbDevices.length > 0 ? readyUsbDevices : actionableUsbDevices;
     if (pool.length === 0) {
       setProvisionSerial('');
       return;
     }
-    if (!provisionSerial || !pool.some((u) => u.serial === provisionSerial)) {
-      setProvisionSerial(pool[0].serial);
+    if (provisionSerial && readyUsbDevices.some((u) => u.serial === provisionSerial)) {
+      return;
     }
+    const preferred = actionableUsbDevices[0] ?? pool[0];
+    setProvisionSerial(preferred.serial);
   }, [actionableUsbDevices, readyUsbDevices, provisionSerial]);
 
   const loadHostWifi = useCallback(async () => {
@@ -752,7 +731,6 @@ export default function App() {
     topCollapsed,
     viewMode,
     visibleDevices.length,
-    Boolean(lastRun || error),
     unauthUsbDevices.length,
     actionableUsbDevices.length,
   ]);
@@ -783,7 +761,6 @@ export default function App() {
       device={d}
       frameStore={frameStore}
       gridMirror={gridMirror}
-      frameMode={frameMode}
       latestAgentVersion={latestAgentVersion}
       compact={computedGrid.compact}
       essentialOnly={focusMode}
@@ -795,14 +772,11 @@ export default function App() {
     />
   );
 
-  const wideLayout = focusMode || gridConfig.preset === 'fit' || (computedGrid.columns ?? 0) >= 6;
-
   return (
     <div
       className={[
-        'mx-auto flex min-h-screen w-full flex-col',
-        wideLayout ? 'max-w-none' : 'max-w-[2400px]',
-        focusMode ? 'gap-1.5 px-2.5 py-1.5' : 'gap-2 px-3.5 py-2.5 sm:px-5',
+        'mx-auto flex min-h-screen w-full max-w-none flex-col',
+        focusMode ? 'gap-1.5 px-2.5 py-1.5' : 'gap-2 px-3 py-2 sm:px-4',
       ].join(' ')}
     >
       <div ref={topChromeRef} className="relative flex flex-col gap-2">
@@ -884,21 +858,6 @@ export default function App() {
                 onChange={setGridConfig}
               />
 
-              <div className="hidden rounded-lg bg-slate-950/80 p-0.5 ring-1 ring-slate-800 xl:flex">
-                {(['crop', 'blend', 'mono', 'sbs'] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => changeFrameMode(m)}
-                    className={`rounded px-1.5 py-0.5 font-medium transition ${
-                      frameMode === m ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {m === 'crop' ? '크롭' : m === 'blend' ? '합성' : m === 'mono' ? '단안' : '양안'}
-                  </button>
-                ))}
-              </div>
-
               <div className="ml-auto flex flex-wrap items-center gap-1">
                 <button
                   type="button"
@@ -974,33 +933,6 @@ export default function App() {
                 </button>
               </div>
             </header>
-
-            {(lastRun || error) && (
-              <div className="flex items-center gap-2 rounded-lg bg-slate-900/95 px-3 py-1 text-[11px] ring-1 ring-slate-700">
-                {error ? (
-                  <span className="truncate text-rose-300">오류: {error}</span>
-                ) : lastRun ? (
-                  <>
-                    <span className="font-semibold text-slate-200">{lastRun.action} 완료</span>
-                    <span className="text-emerald-300">
-                      성공 {lastRun.results.filter((r) => r.success).length}
-                    </span>
-                    {lastRun.results.some((r) => !r.success) && (
-                      <span className="text-rose-400">
-                        실패 {lastRun.results.filter((r) => !r.success).length}
-                      </span>
-                    )}
-                  </>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={dismissResult}
-                  className="ml-auto text-slate-400 hover:text-slate-200"
-                >
-                  닫기 ✕
-                </button>
-              </div>
-            )}
 
             {showFocusControls && (
               <>
@@ -1123,7 +1055,7 @@ export default function App() {
               />
             </header>
 
-            {!topCollapsed && (unauthUsbDevices.length > 0 || actionableUsbDevices.length > 0) && (
+            {!topCollapsed && usbDevices.length > 0 && (
               <section
                 className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs ring-1 ${
                   unauthUsbDevices.length > 0 && readyUsbDevices.length === 0
@@ -1131,27 +1063,39 @@ export default function App() {
                     : 'bg-sky-400/15 text-slate-100 ring-sky-400/40'
                 }`}
               >
-                <div className="truncate font-medium">
-                  {unauthUsbDevices.length > 0 && readyUsbDevices.length === 0 ? (
-                    <span className="text-amber-300">
-                      ⚠ USB 기기({unauthUsbDevices[0].serial}) 디버깅 승인 대기 — 헤드셋 내 [항상 허용]을 눌러주세요
-                    </span>
-                  ) : (
-                    <span className="text-sky-300">
-                      🔌 USB 대상 감지 ({actionableUsbDevices.length}대):{' '}
-                      {actionableUsbDevices
-                        .map((u) => {
-                          const ex = deviceMap.get(u.serial);
-                          const tag = !ex
-                            ? '신규 등록'
-                            : !ex.agentConnected
-                              ? '재연결 필요'
-                              : `업데이트 → v${latestAgentVersion}`;
-                          return `${ex?.alias ?? u.model ?? 'XR'} (${tag})`;
-                        })
-                        .join(', ')}
-                    </span>
-                  )}
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                  <span className="font-medium text-sky-200">🔌 USB 인식 ({usbDevices.length}대):</span>
+                  {usbDevices.map((u) => {
+                    const ex = deviceMap.get(u.serial);
+                    const tag =
+                      u.state !== 'device'
+                        ? u.state === 'unauthorized'
+                          ? '승인대기'
+                          : u.state
+                        : !ex
+                          ? '신규 등록'
+                          : !ex.agentConnected
+                            ? '재연결 필요'
+                            : latestAgentVersion && ex.agentVersion !== latestAgentVersion
+                              ? `업데이트→v${latestAgentVersion}`
+                              : '연결 완료';
+                    const chipTone =
+                      u.state !== 'device' || (ex && !ex.agentConnected)
+                        ? 'bg-amber-400/20 text-amber-200 ring-amber-400/35'
+                        : !ex || (latestAgentVersion && ex.agentVersion !== latestAgentVersion)
+                          ? 'bg-sky-500/20 text-sky-200 ring-sky-400/35'
+                          : 'bg-emerald-400/15 text-emerald-200 ring-emerald-400/30';
+                    return (
+                      <span
+                        key={u.serial}
+                        title={u.serial}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${chipTone}`}
+                      >
+                        <span>{ex?.alias ?? u.model ?? 'XR'}</span>
+                        <span className="opacity-80">({tag})</span>
+                      </span>
+                    );
+                  })}
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button
@@ -1166,7 +1110,7 @@ export default function App() {
                     onClick={openProvisionModal}
                     className="rounded-md bg-sky-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-sky-400"
                   >
-                    {usbSummary.needsUpdate > 0 && usbSummary.needsRegister === 0 ? '🔄 업데이트' : '🔌 바로 등록'}
+                    {usbSummary.needsUpdate > 0 && usbSummary.needsRegister === 0 ? '🔄 업데이트' : '🔌 USB 등록'}
                   </button>
                 </div>
               </section>
@@ -1188,8 +1132,6 @@ export default function App() {
                 onOpenEnvPresets={openEnvPresetsModal}
               />
             )}
-
-            <ResultsPanel run={lastRun} error={error} onDismiss={dismissResult} />
 
             {!topCollapsed && (
               <WirelessAdbPanel
@@ -1272,21 +1214,6 @@ export default function App() {
                 resolvedColumns={computedGrid.columns}
                 onChange={setGridConfig}
               />
-
-              <div className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800" title="실시간 화면 표시 방식 비교">
-                {(['crop', 'blend', 'mono', 'sbs'] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => changeFrameMode(m)}
-                    className={`rounded-md px-2 py-0.5 font-medium transition ${
-                      frameMode === m ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {m === 'crop' ? '중앙 크롭' : m === 'blend' ? '양안 합성' : m === 'mono' ? '단안' : '양안'}
-                  </button>
-                ))}
-              </div>
 
               <div
                 className="flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800"
@@ -1392,7 +1319,6 @@ export default function App() {
                       adbStatus={adbStatus}
                       adbByIp={adbByIp}
                       gridMirror={gridMirror}
-                      frameMode={frameMode}
                       latestAgentVersion={latestAgentVersion}
                       showDetails={showDetails}
                       selected={selected.has(d.serial)}
@@ -1412,14 +1338,14 @@ export default function App() {
         )}
       </div>
 
+      <ResultsPanel run={lastRun} error={error} onDismiss={dismissResult} />
+
       {inspectedDevice && (
         <MirrorModal
           device={inspectedDevice}
           frameStore={frameStore}
-          initialFrameMode={frameMode}
-          inspectParams={INSPECT_MIRROR_PRESETS[streamQuality]}
           busy={busy}
-          onSend={(req) => void sendCommand({ ...req, target: inspectedDevice.serial })}
+          onSend={(req, opts) => void sendCommand({ ...req, target: inspectedDevice.serial }, opts)}
           onClose={closeInspect}
         />
       )}
@@ -1459,311 +1385,43 @@ export default function App() {
       )}
 
       {showAddGuide && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-          onClick={() => setShowAddGuide(false)}
-        >
-          <div
-            className="flex max-h-[90vh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-2xl bg-slate-900 p-6 shadow-xl ring-1 ring-slate-700"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-base font-bold text-slate-50">USB로 기기 등록 · 재연결</h2>
-                <p className="mt-0.5 text-xs text-slate-400">
-                  새 기기 최초 등록 또는 관제 PC Wi-Fi 변경 시 USB 케이블로 10초 만에 설정합니다.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowAddGuide(false)}
-                className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
-              >
-                ✕ 닫기
-              </button>
-            </div>
-
-            {/* 실시간 USB 연결 감지 상태 */}
-            <div className="flex flex-col gap-2 rounded-xl bg-slate-950 p-3.5 ring-1 ring-slate-800">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-200">실시간 연결 상태 확인</span>
-                <button
-                  type="button"
-                  onClick={() => void refreshAdb(true)}
-                  className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700"
-                >
-                  ↻ USB 다시 스캔
-                </button>
-              </div>
-
-              <div className="grid gap-2 sm:grid-cols-2">
-                <div className="flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-xs ring-1 ring-slate-800">
-                  <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${connected ? 'bg-emerald-400' : 'bg-rose-500'}`} />
-                  <div>
-                    <div className="font-semibold text-slate-100">1. 관제 서버</div>
-                    <div className="text-[11px] text-slate-400">{connected ? '정상 실행 중' : '연결 끊김'}</div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-xs ring-1 ring-slate-800">
-                  <span
-                    className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                      readyUsbDevices.length > 0
-                        ? 'bg-emerald-400'
-                        : unauthUsbDevices.length > 0
-                          ? 'animate-pulse bg-amber-400'
-                          : 'bg-slate-600'
-                    }`}
-                  />
-                  <div className="min-w-0">
-                    <div className="font-semibold text-slate-100">2. USB 헤드셋 인식</div>
-                    <div className="truncate text-[11px] text-slate-400">
-                      {readyUsbDevices.length > 0
-                        ? (() => {
-                            const u = readyUsbDevices[0];
-                            const ex = deviceMap.get(u.serial);
-                            const name = ex?.alias ? `${ex.alias} · ` : '';
-                            return `${name}${u.model || '기기'} (${u.serial}) 준비됨`;
-                          })()
-                        : unauthUsbDevices.length > 0
-                          ? '헤드셋 내 [USB 디버깅 허용] 대기 중'
-                          : '연결된 USB 기기 없음'}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {unauthUsbDevices.length > 0 && readyUsbDevices.length === 0 && (
-                <div className="rounded-lg bg-amber-400/15 px-3 py-2 text-xs text-amber-300 ring-1 ring-amber-400/30">
-                  <strong>조치 필요:</strong> 헤드셋을 착용하면 보이는 <strong>&lsquo;USB 디버깅을 허용하시겠습니까?&rsquo;</strong>{' '}
-                  창에서 <strong>[항상 허용]</strong>을 누른 뒤 위 <strong>↻ USB 다시 스캔</strong>을 눌러주세요.
-                </div>
-              )}
-            </div>
-
-            {/* HMD Wi-Fi 자동 동기화 (PC 모바일 핫스팟 / 현재 공유기) */}
-            <div className="flex flex-col gap-2.5 rounded-xl bg-slate-950 p-4 ring-1 ring-slate-800">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-emerald-300">
-                  <input
-                    type="checkbox"
-                    checked={syncWifiEnabled}
-                    onChange={(e) => setSyncWifiEnabled(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded accent-emerald-400"
-                  />
-                  <span>📶 등록 시 HMD Wi-Fi도 PC와 동일하게 자동 변경</span>
-                </label>
-                <button
-                  type="button"
-                  disabled={!connected || loadingHostWifi || provisioning}
-                  onClick={() => void loadHostWifi()}
-                  className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700 disabled:opacity-40"
-                >
-                  {loadingHostWifi ? '조회 중…' : '↻ PC Wi-Fi 다시 불러오기'}
-                </button>
-              </div>
-
-              {hostWifiInfo && (
-                <div
-                  className={`text-[11px] ${
-                    hostWifiInfo.ok
-                      ? 'text-emerald-300'
-                      : hostWifiInfo.enterprise
-                        ? 'text-amber-300'
-                        : 'text-slate-400'
-                  }`}
-                >
-                  {hostWifiInfo.source === 'hotspot' ? '📡 ' : hostWifiInfo.ok ? '✓ ' : 'ℹ '}
-                  {hostWifiInfo.message}
-                </div>
-              )}
-
-              {savedWifiPresets.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <span className="font-semibold text-amber-300">기억된 망 선택:</span>
-                  {savedWifiPresets.map((w) => {
-                    const active = wifiSsid.trim() === w.ssid;
-                    return (
-                      <button
-                        key={w.id}
-                        type="button"
-                        onClick={() => {
-                          setWifiSsid(w.ssid);
-                          setWifiPassword(w.password);
-                          setWifiSecurity(w.security);
-                          setSyncWifiEnabled(true);
-                        }}
-                        className={`rounded-md px-2 py-0.5 font-medium ring-1 transition ${
-                          active
-                            ? 'bg-sky-500 text-slate-950 ring-sky-400'
-                            : 'bg-slate-900 text-slate-200 ring-slate-700 hover:border-sky-400 hover:text-sky-300'
-                        }`}
-                      >
-                        {w.isHotspot ? '📡 ' : '📶 '}
-                        {w.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              <div className="grid gap-2 sm:grid-cols-12">
-                <input
-                  value={wifiSsid}
-                  onChange={(e) => setWifiSsid(e.target.value)}
-                  placeholder="Wi-Fi 이름 (SSID)"
-                  spellCheck={false}
-                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400 sm:col-span-5"
-                />
-                <div className="relative flex items-center sm:col-span-4">
-                  <input
-                    type={showWifiPw ? 'text' : 'password'}
-                    value={wifiPassword}
-                    onChange={(e) => setWifiPassword(e.target.value)}
-                    placeholder="비밀번호 (개방형은 비움)"
-                    spellCheck={false}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-900 py-1.5 pr-11 pl-3 text-xs text-slate-100 outline-none focus:border-sky-400"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowWifiPw((v) => !v)}
-                    className="absolute right-1.5 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                  >
-                    {showWifiPw ? '숨김' : '보기'}
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  disabled={!connected || provisioning || readyUsbDevices.length === 0 || !wifiSsid.trim()}
-                  onClick={() => void runSyncWifiOnly()}
-                  title="앱 재설치 없이 USB 연결된 기기의 Wi-Fi만 즉시 변경합니다"
-                  className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-400/40 transition hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-40 sm:col-span-3"
-                >
-                  📶 Wi-Fi만 변경
-                </button>
-              </div>
-            </div>
-
-            {/* 바로 등록 입력 & 실행 영역 */}
-            <div className="flex flex-col gap-2.5 rounded-xl bg-slate-950 p-4 ring-1 ring-slate-800">
-              <div className="text-xs font-semibold text-sky-300">기기 이름 지정 및 원클릭 등록</div>
-              {actionableUsbDevices.length > 1 ? (
-                <select
-                  value={provisionSerial}
-                  onChange={(e) => setProvisionSerial(e.target.value)}
-                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400"
-                >
-                  {actionableUsbDevices.map((u) => {
-                    const ex = deviceMap.get(u.serial);
-                    const label = ex?.alias ? `${ex.alias} · ${u.model || 'XR 기기'}` : u.model || 'XR 기기';
-                    return (
-                      <option key={u.serial} value={u.serial}>
-                        대상 기기: {label} ({u.serial})
-                      </option>
-                    );
-                  })}
-                </select>
-              ) : actionableUsbDevices.length === 1 ? (
-                <div className="rounded-lg bg-slate-900 px-3 py-2 text-xs text-slate-200 ring-1 ring-slate-800">
-                  대상 기기:{' '}
-                  <strong>
-                    {deviceMap.get(actionableUsbDevices[0].serial)?.alias
-                      ? `${deviceMap.get(actionableUsbDevices[0].serial)?.alias} · `
-                      : ''}
-                    {actionableUsbDevices[0].model || 'XR 기기'}
-                  </strong>{' '}
-                  ({actionableUsbDevices[0].serial})
-                </div>
-              ) : readyUsbDevices.length > 0 ? (
-                <div className="rounded-lg bg-emerald-400/10 px-3 py-2 text-xs text-emerald-300 ring-1 ring-emerald-400/25">
-                  연결된 USB 기기({readyUsbDevices.length}대)가 모두 최신 버전으로 정상 연결되어 있습니다.
-                </div>
-              ) : null}
-              <div className="flex flex-wrap gap-2">
-                <input
-                  value={newAlias}
-                  onChange={(e) => setNewAlias(e.target.value)}
-                  placeholder="기기 이름 (예: No.2, Quest-03 · 비워두면 기존 이름 유지)"
-                  className="min-w-[13rem] flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-sky-400"
-                />
-                <button
-                  type="button"
-                  disabled={!connected || provisioning}
-                  onClick={() => void runProvision()}
-                  className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {provisioning ? '⏳ 설치 및 연결 중…' : '🔌 USB 연결된 기기 바로 등록'}
-                </button>
-                {actionableUsbDevices.length > 1 && (
-                  <button
-                    type="button"
-                    disabled={!connected || provisioning}
-                    onClick={() => void runProvisionAll()}
-                    className="rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    대상 {actionableUsbDevices.length}대 일괄 등록
-                  </button>
-                )}
-              </div>
-              {provisioning && (
-                <div className="text-xs text-sky-300">
-                  Agent 설치 · 필수 권한 부여 · 관제 서버 주소 주입 · 접속 확인을 자동으로 수행 중입니다 (약 5~15초, 헤드셋 미착용 상태에서도 동작합니다)…
-                </div>
-              )}
-              {provisionRes && (
-                <div
-                  className={`rounded-lg px-3.5 py-2.5 text-xs leading-relaxed ring-1 ${
-                    provisionRes.ok
-                      ? 'bg-emerald-400/15 text-emerald-300 ring-emerald-400/35'
-                      : 'bg-rose-400/15 text-rose-300 ring-rose-400/35'
-                  }`}
-                >
-                  <div className="font-semibold">{provisionRes.ok ? '✅ 등록 완료' : '⚠ 등록 확인 필요'}</div>
-                  <div className="mt-0.5 text-slate-100">{provisionRes.message}</div>
-                </div>
-              )}
-            </div>
-
-            {/* 초보자용 3단계 가이드 */}
-            <ol className="grid gap-2.5 text-xs sm:grid-cols-3">
-              <li className="rounded-lg bg-slate-950 p-3 ring-1 ring-slate-800">
-                <div className="font-semibold text-sky-300">1단계 · 같은 Wi-Fi</div>
-                <p className="mt-1 leading-relaxed text-slate-300">
-                  기기 전원을 켜고 관제 PC와 <strong className="text-slate-100">동일한 Wi-Fi</strong>에 연결합니다.
-                </p>
-              </li>
-              <li className="rounded-lg bg-slate-950 p-3 ring-1 ring-slate-800">
-                <div className="font-semibold text-sky-300">2단계 · USB 연결</div>
-                <p className="mt-1 leading-relaxed text-slate-300">
-                  USB 케이블을 연결하고 최초 1회 헤드셋 내 <strong className="text-slate-100">USB 디버깅 항상 허용</strong>을 누릅니다.
-                </p>
-              </li>
-              <li className="rounded-lg bg-slate-950 p-3 ring-1 ring-slate-800">
-                <div className="font-semibold text-sky-300">3단계 · 등록 후 분리</div>
-                <p className="mt-1 leading-relaxed text-slate-300">
-                  위 등록 버튼을 눌러 완료 메시지가 뜨면 <strong className="text-slate-100">USB를 뽑아도 무선으로 유지</strong>됩니다.
-                </p>
-              </li>
-            </ol>
-
-            {/* 현장 운영 주의사항 (라이트/다크 모든 테마 고대비 보장) */}
-            <div className="rounded-xl bg-amber-400/15 p-3.5 text-xs ring-1 ring-amber-400/35">
-              <div className="font-semibold text-amber-300">💡 현장 운영 주의사항</div>
-              <ul className="mt-1.5 list-disc space-y-1 pl-4 leading-relaxed text-slate-200">
-                <li>
-                  <strong className="text-slate-50">관제 PC Wi-Fi/IP 변경 시:</strong> 기기 IP가 바뀌는 것은 무관하지만,{' '}
-                  <strong className="text-slate-50">관제 PC의 IP</strong>가 바뀌면 기존 기기가 이전 IP로 접속을 시도하므로 USB를 꽂아 위 버튼으로 다시 등록해 주세요. (기존 기기 이름은 그대로 유지됩니다)
-                </li>
-                <li>
-                  <strong className="text-slate-50">인터넷 없는 공유기 환경:</strong> 폐쇄망에서도 정상 동작합니다. 헤드셋에 &lsquo;인터넷 연결 없음&rsquo; 알림이 뜨면 <strong className="text-slate-50">연결 유지</strong>를 선택하세요.
-                </li>
-                <li>
-                  <strong className="text-slate-50">헤드셋 재부팅 후:</strong> 전원을 껐다 켜도 관제 서버 접속은 자동 복구됩니다. (외부 앱 ADB 폴백이 필요할 때만 USB로 1회 재연결)
-                </li>
-              </ul>
-            </div>
-          </div>
-        </div>
+        <UsbProvisionModal
+          connected={connected}
+          usbDevices={usbDevices}
+          deviceMap={deviceMap}
+          latestAgentVersion={latestAgentVersion}
+          provisionSerial={provisionSerial}
+          onSelectSerial={setProvisionSerial}
+          newAlias={newAlias}
+          onChangeAlias={setNewAlias}
+          provisioning={provisioning}
+          provisionRes={provisionRes}
+          syncWifiEnabled={syncWifiEnabled}
+          onToggleSyncWifi={setSyncWifiEnabled}
+          wifiSsid={wifiSsid}
+          onChangeWifiSsid={setWifiSsid}
+          wifiPassword={wifiPassword}
+          onChangeWifiPassword={setWifiPassword}
+          wifiSecurity={wifiSecurity}
+          onChangeWifiSecurity={setWifiSecurity}
+          showWifiPw={showWifiPw}
+          onToggleShowWifiPw={() => setShowWifiPw((v) => !v)}
+          hostWifiInfo={hostWifiInfo}
+          loadingHostWifi={loadingHostWifi}
+          savedWifiPresets={savedWifiPresets}
+          onSelectWifiPreset={(w) => {
+            setWifiSsid(w.ssid);
+            setWifiPassword(w.password);
+            setWifiSecurity(w.security);
+            setSyncWifiEnabled(true);
+          }}
+          onRefreshUsb={() => void refreshAdb(true)}
+          onLoadHostWifi={() => void loadHostWifi()}
+          onSyncWifiOnly={() => void runSyncWifiOnly()}
+          onProvisionOne={(serial) => void runProvision(serial)}
+          onProvisionAll={() => void runProvisionAll()}
+          onClose={() => setShowAddGuide(false)}
+        />
       )}
     </div>
   );

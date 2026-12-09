@@ -1,30 +1,19 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CommandRequest, DeviceSnapshot } from '@protocol';
 import type { FrameStore } from '../hooks/frameStore';
-import FrameView, { type FrameViewMode } from './FrameView';
+import FrameView from './FrameView';
 
 interface Props {
   device: DeviceSnapshot;
   frameStore: FrameStore;
-  initialFrameMode?: FrameViewMode;
-  inspectParams?: { fps: number; width: number; height: number; quality: number };
   busy: boolean;
-  onSend: (req: Omit<CommandRequest, 'target'>) => void;
+  onSend: (req: Omit<CommandRequest, 'target'>, opts?: { background?: boolean }) => void;
   onClose: () => void;
 }
-
-const MODE_LABEL: Record<FrameViewMode, string> = {
-  crop: '중앙 크롭',
-  blend: '양안 합성',
-  mono: '단안',
-  sbs: '양안',
-};
 
 export default function MirrorModal({
   device: d,
   frameStore,
-  initialFrameMode = 'crop',
-  inspectParams,
   busy,
   onSend,
   onClose,
@@ -38,10 +27,76 @@ export default function MirrorModal({
   const [brightnessPct, setBrightnessPct] = useState(
     d.brightnessPct !== undefined && d.brightnessPct >= 0 ? d.brightnessPct : 80,
   );
+  const [volSynced, setVolSynced] = useState(false);
+  const [brightSynced, setBrightSynced] = useState(false);
   const [waitedSec, setWaitedSec] = useState(0);
-  const [frameMode, setFrameMode] = useState<FrameViewMode>(initialFrameMode);
-  const [blendShift, setBlendShift] = useState(4);
   const pkg = d.foregroundPackage;
+
+  const onSendRef = useRef(onSend);
+  onSendRef.current = onSend;
+  const volTimerRef = useRef<number | undefined>(undefined);
+  const brightTimerRef = useRef<number | undefined>(undefined);
+  const volFlashRef = useRef<number | undefined>(undefined);
+  const brightFlashRef = useRef<number | undefined>(undefined);
+  const lastSentVolRef = useRef<number | null>(null);
+  const lastSentBrightRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(volTimerRef.current);
+      window.clearTimeout(brightTimerRef.current);
+      window.clearTimeout(volFlashRef.current);
+      window.clearTimeout(brightFlashRef.current);
+    };
+  }, []);
+
+  const flashSynced = (kind: 'vol' | 'bright') => {
+    if (kind === 'vol') {
+      setVolSynced(true);
+      window.clearTimeout(volFlashRef.current);
+      volFlashRef.current = window.setTimeout(() => setVolSynced(false), 1200);
+    } else {
+      setBrightSynced(true);
+      window.clearTimeout(brightFlashRef.current);
+      brightFlashRef.current = window.setTimeout(() => setBrightSynced(false), 1200);
+    }
+  };
+
+  const dispatchVolume = (next: number) => {
+    if (lastSentVolRef.current === next) return;
+    lastSentVolRef.current = next;
+    onSendRef.current({ action: 'SET_VOLUME', params: { volumePct: next } }, { background: true });
+    flashSynced('vol');
+  };
+
+  const dispatchBrightness = (next: number) => {
+    if (lastSentBrightRef.current === next) return;
+    lastSentBrightRef.current = next;
+    onSendRef.current({ action: 'SET_BRIGHTNESS', params: { brightnessPct: next } }, { background: true });
+    flashSynced('bright');
+  };
+
+  const handleVolumeChange = (next: number) => {
+    setVolumePct(next);
+    window.clearTimeout(volTimerRef.current);
+    volTimerRef.current = window.setTimeout(() => dispatchVolume(next), 180);
+  };
+
+  const flushVolume = (val = volumePct) => {
+    window.clearTimeout(volTimerRef.current);
+    dispatchVolume(val);
+  };
+
+  const handleBrightnessChange = (next: number) => {
+    setBrightnessPct(next);
+    window.clearTimeout(brightTimerRef.current);
+    brightTimerRef.current = window.setTimeout(() => dispatchBrightness(next), 180);
+  };
+
+  const flushBrightness = (val = brightnessPct) => {
+    window.clearTimeout(brightTimerRef.current);
+    dispatchBrightness(val);
+  };
 
   useEffect(() => {
     if (frame || d.status !== 'ONLINE') {
@@ -72,7 +127,7 @@ export default function MirrorModal({
             <div className="flex items-center gap-2">
               <span className={`h-2.5 w-2.5 rounded-full ${d.status === 'ONLINE' ? 'bg-emerald-400' : 'bg-slate-600'}`} />
               <h2 className="text-base font-semibold text-slate-50">
-                {d.alias} · 실시간 화면 ({MODE_LABEL[frameMode]})
+                {d.alias} · 실시간 화면 (단안 최적화)
               </h2>
             </div>
             <div className="mt-0.5 font-mono text-xs text-slate-400">
@@ -80,42 +135,6 @@ export default function MirrorModal({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex rounded-lg bg-slate-950 p-0.5 ring-1 ring-slate-800">
-              {(['crop', 'blend', 'mono', 'sbs'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => {
-                    const prevStereo = frameMode === 'blend' || frameMode === 'sbs';
-                    const nextStereo = m === 'blend' || m === 'sbs';
-                    setFrameMode(m);
-                    if (prevStereo !== nextStereo && inspectParams) {
-                      onSend({ action: 'SET_MIRROR', params: { enabled: true, ...inspectParams, stereo: nextStereo } });
-                    }
-                  }}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                    frameMode === m ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {MODE_LABEL[m]}
-                </button>
-              ))}
-            </div>
-            {frameMode === 'blend' && (
-              <label className="flex items-center gap-1.5 rounded-lg bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 ring-1 ring-slate-800">
-                <span>정렬</span>
-                <input
-                  type="range"
-                  min={-10}
-                  max={15}
-                  step={1}
-                  value={blendShift}
-                  onChange={(e) => setBlendShift(Number(e.target.value))}
-                  className="h-1 w-16 accent-sky-400"
-                />
-                <span className="w-7 text-right tabular-nums">{blendShift}%</span>
-              </label>
-            )}
             <button
               type="button"
               onClick={onClose}
@@ -128,7 +147,7 @@ export default function MirrorModal({
 
         <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-slate-950 ring-1 ring-slate-800">
           {d.status === 'ONLINE' && frame ? (
-            <FrameView frame={frame} alt={`${d.alias} 화면`} mode={frameMode} blendShiftPct={blendShift} />
+            <FrameView frame={frame} alt={`${d.alias} 화면`} />
           ) : (
             <div className="grid h-full place-items-center px-6 text-center text-sm text-slate-400">
               {d.status !== 'ONLINE' ? (
@@ -199,7 +218,7 @@ export default function MirrorModal({
             ■ 앱 종료
           </button>
           <span className="mx-1 h-5 w-px bg-slate-800" />
-          <div className="flex items-center gap-1.5 text-xs">
+          <div className="flex items-center gap-1.5 text-xs" title="슬라이드를 움직이면 즉시 적용됩니다">
             <span className="text-slate-400">🔊</span>
             <input
               type="range"
@@ -207,21 +226,22 @@ export default function MirrorModal({
               max={100}
               step={5}
               value={volumePct}
-              onChange={(e) => setVolumePct(Number(e.target.value))}
-              className="h-1.5 w-20 accent-sky-400"
-              aria-label="기기 음량"
+              onChange={(e) => handleVolumeChange(Number(e.target.value))}
+              onPointerUp={() => flushVolume()}
+              onTouchEnd={() => flushVolume()}
+              onKeyUp={() => flushVolume()}
+              className="h-1.5 w-24 cursor-pointer accent-sky-400"
+              aria-label="기기 음량 (즉시 적용)"
             />
-            <span className="w-8 text-right tabular-nums text-slate-200">{volumePct}%</span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onSend({ action: 'SET_VOLUME', params: { volumePct } })}
-              className="rounded-md bg-slate-700 px-2 py-1 text-[11px] font-medium text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+            <span
+              className={`w-10 text-right font-medium tabular-nums transition-colors ${
+                volSynced ? 'text-emerald-300' : 'text-slate-200'
+              }`}
             >
-              적용
-            </button>
+              {volumePct}%{volSynced ? '✓' : ''}
+            </span>
           </div>
-          <div className="flex items-center gap-1.5 text-xs">
+          <div className="flex items-center gap-1.5 text-xs" title="슬라이드를 움직이면 즉시 적용됩니다">
             <span className="text-slate-400">☀</span>
             <input
               type="range"
@@ -229,19 +249,20 @@ export default function MirrorModal({
               max={100}
               step={5}
               value={brightnessPct}
-              onChange={(e) => setBrightnessPct(Number(e.target.value))}
-              className="h-1.5 w-20 accent-amber-400"
-              aria-label="기기 밝기"
+              onChange={(e) => handleBrightnessChange(Number(e.target.value))}
+              onPointerUp={() => flushBrightness()}
+              onTouchEnd={() => flushBrightness()}
+              onKeyUp={() => flushBrightness()}
+              className="h-1.5 w-24 cursor-pointer accent-amber-400"
+              aria-label="기기 밝기 (즉시 적용)"
             />
-            <span className="w-8 text-right tabular-nums text-slate-200">{brightnessPct}%</span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onSend({ action: 'SET_BRIGHTNESS', params: { brightnessPct } })}
-              className="rounded-md bg-slate-700 px-2 py-1 text-[11px] font-medium text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+            <span
+              className={`w-10 text-right font-medium tabular-nums transition-colors ${
+                brightSynced ? 'text-emerald-300' : 'text-slate-200'
+              }`}
             >
-              적용
-            </button>
+              {brightnessPct}%{brightSynced ? '✓' : ''}
+            </span>
           </div>
         </div>
       </div>

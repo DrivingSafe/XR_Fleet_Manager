@@ -15,7 +15,7 @@ import {
   warnReasons,
   wifiTone,
 } from '../lib/status';
-import FrameView, { type FrameViewMode } from './FrameView';
+import FrameView from './FrameView';
 import StatusChip from './StatusChip';
 
 interface Props {
@@ -24,7 +24,6 @@ interface Props {
   adbStatus: WirelessAdbStatus | null;
   adbByIp: Map<string, AdbWirelessDevice>;
   gridMirror: boolean;
-  frameMode?: FrameViewMode;
   latestAgentVersion?: string;
   showDetails: boolean;
   selected: boolean;
@@ -41,7 +40,6 @@ export default memo(function DeviceCard({
   adbStatus,
   adbByIp,
   gridMirror,
-  frameMode = 'crop',
   latestAgentVersion,
   showDetails,
   selected,
@@ -227,7 +225,7 @@ export default memo(function DeviceCard({
           title={online ? '클릭하여 확대 보기' : undefined}
         >
           {online && frame ? (
-            <FrameView frame={frame} alt={`${d.alias} 미리보기`} mode={frameMode} />
+            <FrameView frame={frame} alt={`${d.alias} 미리보기`} />
           ) : (
             <div className="grid h-full place-items-center px-2 text-center text-[11px] text-slate-500">
               {online ? '화면 수신 대기…' : link.label}

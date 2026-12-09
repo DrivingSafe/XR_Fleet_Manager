@@ -22,14 +22,15 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
     });
   }, [status]);
 
-  const connectUsb = async () => {
+  const connectUsb = async (serialOverride?: string) => {
+    const targetSerial = serialOverride ?? (selectedUsb || undefined);
     setBusy(true);
     setMsg(null);
     try {
       const res = await fetch(`${apiUrl}/api/adb/connect`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ serial: selectedUsb || undefined }),
+        body: JSON.stringify({ serial: targetSerial }),
       });
       const data = (await res.json()) as { ok: boolean; message: string };
       setMsg({ ok: data.ok, text: data.message });
@@ -106,7 +107,7 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
           </div>
         )}
         <span className="ml-auto text-xs text-slate-400">
-          무선 연결 {status?.wirelessDevices.length ?? 0}대 · 실행 중 미리보기{' '}
+          USB 인식 {status?.usbDevices.length ?? 0}대 · 무선 연결 {status?.wirelessDevices.length ?? 0}대 · 실행 중 미리보기{' '}
           {status?.wirelessDevices.filter((d) => d.previewRunning).length ?? 0}대
         </span>
       </div>
@@ -157,6 +158,38 @@ export default function WirelessAdbPanel({ apiUrl, connected, status, onRefresh 
               }`}
             >
               {msg.text}
+            </div>
+          )}
+
+          {status && status.usbDevices.length > 0 && (
+            <div className="divide-y divide-slate-800 rounded-lg bg-slate-950/70 ring-1 ring-slate-800">
+              <div className="px-3 py-1.5 text-[11px] font-medium text-sky-300">
+                연결된 USB 인식 기기 ({status.usbDevices.length}대)
+              </div>
+              {status.usbDevices.map((u) => (
+                <div key={u.serial} className="flex flex-wrap items-center gap-2.5 px-3 py-1.5 text-xs">
+                  <span className={`h-2 w-2 rounded-full ${u.state === 'device' ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+                  <span className="font-medium text-slate-100">{u.model}</span>
+                  <span className="font-mono text-slate-400">{u.serial}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      u.state === 'device' ? 'bg-emerald-400/15 text-emerald-300' : 'bg-amber-400/15 text-amber-300'
+                    }`}
+                  >
+                    {u.state === 'device' ? '준비됨' : u.state === 'unauthorized' ? '승인 대기' : u.state}
+                  </span>
+                  {u.state === 'device' && (
+                    <button
+                      type="button"
+                      disabled={!connected || busy}
+                      onClick={() => void connectUsb(u.serial)}
+                      className="ml-auto rounded bg-sky-500/20 px-2.5 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-sky-400/40 hover:bg-sky-500 hover:text-slate-950 disabled:opacity-40"
+                    >
+                      무선 ADB 연결
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
           )}
 

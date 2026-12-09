@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CommandRequest } from '@protocol';
 import type { InstalledApp } from '../hooks/useQuestSocket';
 import AppPicker, { type FavoriteApp } from './AppPicker';
@@ -23,7 +23,7 @@ interface Props {
   webXrApps?: WebXrAppInfo[];
   onToggleGridMirror: () => void;
   onFetchApps: () => Promise<InstalledApp[]>;
-  onSend: (req: Omit<CommandRequest, 'target'>) => void;
+  onSend: (req: Omit<CommandRequest, 'target'>, opts?: { background?: boolean }) => void;
   onOpenApkDeploy?: () => void;
   onOpenEnvPresets?: () => void;
 }
@@ -106,7 +106,77 @@ export default function BulkControlBar({
   const [kiosk, setKiosk] = useState<KioskMode>('keep');
   const [volumePct, setVolumePct] = useState(50);
   const [brightnessPct, setBrightnessPct] = useState(80);
+  const [volSynced, setVolSynced] = useState(false);
+  const [brightSynced, setBrightSynced] = useState(false);
   const [loadingApps, setLoadingApps] = useState(false);
+
+  const onSendRef = useRef(onSend);
+  onSendRef.current = onSend;
+  const volTimerRef = useRef<number | undefined>(undefined);
+  const brightTimerRef = useRef<number | undefined>(undefined);
+  const volFlashRef = useRef<number | undefined>(undefined);
+  const brightFlashRef = useRef<number | undefined>(undefined);
+  const lastSentVolRef = useRef<number | null>(null);
+  const lastSentBrightRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(volTimerRef.current);
+      window.clearTimeout(brightTimerRef.current);
+      window.clearTimeout(volFlashRef.current);
+      window.clearTimeout(brightFlashRef.current);
+    };
+  }, []);
+
+  const flashSynced = (kind: 'vol' | 'bright') => {
+    if (kind === 'vol') {
+      setVolSynced(true);
+      window.clearTimeout(volFlashRef.current);
+      volFlashRef.current = window.setTimeout(() => setVolSynced(false), 1200);
+    } else {
+      setBrightSynced(true);
+      window.clearTimeout(brightFlashRef.current);
+      brightFlashRef.current = window.setTimeout(() => setBrightSynced(false), 1200);
+    }
+  };
+
+  const dispatchVolume = (next: number) => {
+    if (disabled || targetCount === 0) return;
+    if (lastSentVolRef.current === next) return;
+    lastSentVolRef.current = next;
+    onSendRef.current({ action: 'SET_VOLUME', params: { volumePct: next } }, { background: true });
+    flashSynced('vol');
+  };
+
+  const dispatchBrightness = (next: number) => {
+    if (disabled || targetCount === 0) return;
+    if (lastSentBrightRef.current === next) return;
+    lastSentBrightRef.current = next;
+    onSendRef.current({ action: 'SET_BRIGHTNESS', params: { brightnessPct: next } }, { background: true });
+    flashSynced('bright');
+  };
+
+  const handleVolumeChange = (next: number) => {
+    setVolumePct(next);
+    window.clearTimeout(volTimerRef.current);
+    volTimerRef.current = window.setTimeout(() => dispatchVolume(next), 180);
+  };
+
+  const flushVolume = (val = volumePct) => {
+    window.clearTimeout(volTimerRef.current);
+    dispatchVolume(val);
+  };
+
+  const handleBrightnessChange = (next: number) => {
+    setBrightnessPct(next);
+    window.clearTimeout(brightTimerRef.current);
+    brightTimerRef.current = window.setTimeout(() => dispatchBrightness(next), 180);
+  };
+
+  const flushBrightness = (val = brightnessPct) => {
+    window.clearTimeout(brightTimerRef.current);
+    dispatchBrightness(val);
+  };
   const [webXrOpen, setWebXrOpen] = useState(() => safeGetBool(WEBXR_OPEN_KEY, false));
   const [webXrUrl, setWebXrUrl] = useState(safeGetWebXrUrl);
   const [webXrTunnel, setWebXrTunnel] = useState(() => safeGetBool(WEBXR_TUNNEL_KEY, true));
@@ -248,8 +318,11 @@ export default function BulkControlBar({
     <section className="flex flex-col gap-2 rounded-xl bg-slate-900/80 px-3 py-2.5 ring-1 ring-slate-700/60">
       {/* 1행: 대상 + 앱 선택/실행/종료/고정/모니터링 */}
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="shrink-0 rounded-md bg-sky-400/15 px-2 py-1 text-xs font-semibold text-sky-300 ring-1 ring-inset ring-sky-400/30">
-          {targetLabel} {targetCount}대
+        <span
+          className="shrink-0 rounded-md bg-sky-400/15 px-2 py-1 text-xs font-medium text-sky-300 ring-1 ring-inset ring-sky-400/30"
+          title="기기를 선택하지 않아도 슬라이드·명령이 전체 기기에 즉시 적용됩니다"
+        >
+          {targetLabel === '전체 기기' ? `전체 자동 ${targetCount}대` : `${targetLabel} ${targetCount}대`}
         </span>
         {busy && <span className="animate-pulse text-[11px] text-amber-300">처리 중…</span>}
 
@@ -545,50 +618,60 @@ export default function BulkControlBar({
 
         <span className="hidden h-4 w-px bg-slate-800 sm:block" />
 
-        <div className="flex items-center gap-1.5">
+        <div
+          className="flex items-center gap-1.5"
+          title="슬라이드를 움직이면 선택 여부와 관계없이 대상 기기에 즉시 적용됩니다"
+        >
           <span className="text-slate-400">🔊</span>
           <input
             type="range"
             min={0}
             max={100}
             step={5}
+            disabled={disabled || targetCount === 0}
             value={volumePct}
-            onChange={(e) => setVolumePct(Number(e.target.value))}
-            className="h-1.5 w-20 accent-sky-400"
-            aria-label="음량 조절"
+            onChange={(e) => handleVolumeChange(Number(e.target.value))}
+            onPointerUp={() => flushVolume()}
+            onTouchEnd={() => flushVolume()}
+            onKeyUp={() => flushVolume()}
+            className="h-1.5 w-24 cursor-pointer accent-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+            aria-label="음량 조절 (즉시 적용)"
           />
-          <span className="w-8 text-right font-semibold tabular-nums text-slate-200">{volumePct}%</span>
-          <button
-            type="button"
-            disabled={off}
-            onClick={() => onSend({ action: 'SET_VOLUME', params: { volumePct } })}
-            className="rounded bg-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+          <span
+            className={`w-10 text-right font-medium tabular-nums transition-colors ${
+              volSynced ? 'text-emerald-300' : 'text-slate-200'
+            }`}
           >
-            적용
-          </button>
+            {volumePct}%{volSynced ? '✓' : ''}
+          </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div
+          className="flex items-center gap-1.5"
+          title="슬라이드를 움직이면 선택 여부와 관계없이 대상 기기에 즉시 적용됩니다"
+        >
           <span className="text-slate-400">☀</span>
           <input
             type="range"
             min={0}
             max={100}
             step={5}
+            disabled={disabled || targetCount === 0}
             value={brightnessPct}
-            onChange={(e) => setBrightnessPct(Number(e.target.value))}
-            className="h-1.5 w-20 accent-amber-400"
-            aria-label="화면 밝기 조절"
+            onChange={(e) => handleBrightnessChange(Number(e.target.value))}
+            onPointerUp={() => flushBrightness()}
+            onTouchEnd={() => flushBrightness()}
+            onKeyUp={() => flushBrightness()}
+            className="h-1.5 w-24 cursor-pointer accent-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+            aria-label="화면 밝기 조절 (즉시 적용)"
           />
-          <span className="w-8 text-right font-semibold tabular-nums text-slate-200">{brightnessPct}%</span>
-          <button
-            type="button"
-            disabled={off}
-            onClick={() => onSend({ action: 'SET_BRIGHTNESS', params: { brightnessPct } })}
-            className="rounded bg-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-100 hover:bg-slate-600 disabled:opacity-40"
+          <span
+            className={`w-10 text-right font-medium tabular-nums transition-colors ${
+              brightSynced ? 'text-emerald-300' : 'text-slate-200'
+            }`}
           >
-            적용
-          </button>
+            {brightnessPct}%{brightSynced ? '✓' : ''}
+          </span>
         </div>
 
         <span className="hidden h-4 w-px bg-slate-800 sm:block" />

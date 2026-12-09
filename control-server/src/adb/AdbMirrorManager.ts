@@ -135,7 +135,7 @@ function resolveMirrorProfile(opts?: AdbMirrorOptions, deviceType = 'QUEST'): Mi
   // H.264 인코더는 16의 배수 해상도에서 가장 안정적
   const width = Math.max(160, Math.round(rawW / 16) * 16);
   const height = Math.max(96, Math.round(rawH / 16) * 16);
-  const singleEye = deviceType === 'QUEST' && opts?.stereo !== true;
+  const singleEye = deviceType === 'QUEST';
   const bitRate = width >= 960 ? 1_800_000 : fps <= 6 ? 600_000 : 1_000_000;
   const quality = opts?.quality ?? 45;
   // ffmpeg mjpeg -q:v: 2(최고) ~ 31(최저). quality 35→10, 45→8, 55→6

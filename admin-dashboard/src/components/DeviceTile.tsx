@@ -11,13 +11,12 @@ import {
   warnReasons,
   wifiTone,
 } from '../lib/status';
-import FrameView, { type FrameViewMode } from './FrameView';
+import FrameView from './FrameView';
 
 interface Props {
   device: DeviceSnapshot;
   frameStore: FrameStore;
   gridMirror: boolean;
-  frameMode?: FrameViewMode;
   latestAgentVersion?: string;
   compact?: boolean;
   essentialOnly?: boolean;
@@ -32,7 +31,6 @@ export default memo(function DeviceTile({
   device: d,
   frameStore,
   gridMirror,
-  frameMode = 'crop',
   latestAgentVersion,
   compact = false,
   essentialOnly = false,
@@ -105,7 +103,7 @@ export default memo(function DeviceTile({
         ].join(' ')}
       >
         {online && frame ? (
-          <FrameView frame={frame} alt={`${d.alias} 화면`} mode={frameMode} />
+          <FrameView frame={frame} alt={`${d.alias} 화면`} />
         ) : (
           <div
             className={`grid h-full place-items-center px-2 text-center text-slate-500 ${
