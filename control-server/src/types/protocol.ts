@@ -20,8 +20,8 @@ export const TELEMETRY_INTERVAL_MS = 3_000;
 /** CommandRouter: Agent ACK 대기 시간. 초과 시 ADB 폴백 */
 export const COMMAND_ACK_TIMEOUT_MS = 3_000;
 
-/** 마지막 Telemetry 수신 후 이 시간이 지나면 OFFLINE 판정 (Telemetry 3회 누락) */
-export const DEVICE_OFFLINE_TIMEOUT_MS = 10_000;
+/** 마지막 통신(Telemetry·프레임·Pong) 수신 후 이 시간이 지나면 OFFLINE 판정 */
+export const DEVICE_OFFLINE_TIMEOUT_MS = 20_000;
 
 /** 전체 기기 대상 지정자 */
 export const TARGET_ALL = 'ALL' as const;

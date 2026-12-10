@@ -48,7 +48,7 @@ export function linkState(
   now: number
 ): { kind: LinkStateKind; label: string; tone: Tone; sleeping?: boolean } {
   if (d.status === 'ONLINE' && d.agentConnected !== false) {
-    if (now - d.lastSeen > 15_000) {
+    if (d.lastSeen > 0 && now - d.lastSeen > 35_000) {
       return { kind: 'recovering', label: '응답 지연', tone: 'warn' };
     }
     if (d.screenOn === false) {

@@ -18,7 +18,7 @@ interface Entry {
 }
 
 const WS_OPEN = 1;
-const HEARTBEAT_BROADCAST_MS = 15_000;
+const HEARTBEAT_BROADCAST_MS = 5_000;
 
 function hasMeaningfulChange(a: DeviceSnapshot, b: DeviceSnapshot): boolean {
   return (
@@ -145,6 +145,19 @@ export class DeviceRegistry extends EventEmitter {
 
     this.emit('update', entry.snapshot, shouldBroadcast);
     return entry.snapshot;
+  }
+
+  /** 프레임/ACK/Pong 수신 시에도 lastSeen 을 갱신해 정상 스트리밍 중 오프라인 오판을 방지 */
+  touchBySocket(socket: WebSocket): void {
+    const now = Date.now();
+    for (const entry of this.entries.values()) {
+      if (entry.socket !== socket || entry.snapshot.status !== 'ONLINE') continue;
+      entry.snapshot = { ...entry.snapshot, lastSeen: now };
+      if (now - entry.lastBroadcastAt >= HEARTBEAT_BROADCAST_MS) {
+        entry.lastBroadcastAt = now;
+        this.emit('update', entry.snapshot, true);
+      }
+    }
   }
 
   /** 소켓이 끊기면 해당 기기를 즉시 OFFLINE 처리 (타임아웃 10초를 기다리지 않음) */

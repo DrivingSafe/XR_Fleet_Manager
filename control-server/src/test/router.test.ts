@@ -252,3 +252,31 @@ test('CONFIGURE_SERVER: Agent 성공 시 ADB 미사용, 구버전 Agent 실패 �
   assert.match(fb.adbCalls[0].shell, /com\.questmdm\.agent\.action\.PROVISION/);
   assert.match(fb.adbCalls[0].shell, /serverHistory/);
 });
+
+test('DeviceRegistry.touchBySocket: 프레임/Pong 수신 시 오프라인 sweep 방지 후 무통신 시 OFFLINE 전환', async () => {
+  const registry = new DeviceRegistry(40);
+  const socket = {
+    readyState: 1,
+    close() {},
+    terminate() {},
+    send() {},
+  } as unknown as WebSocket;
+
+  registry.upsertTelemetry(telemetry('S_TOUCH', 'Quest-Touch'), socket);
+  await new Promise((r) => setTimeout(r, 25));
+  registry.touchBySocket(socket);
+  await new Promise((r) => setTimeout(r, 25));
+  (registry as unknown as { sweep(): void }).sweep();
+
+  const aliveSnap = registry.get('S_TOUCH');
+  assert.equal(aliveSnap?.status, 'ONLINE');
+  assert.equal(aliveSnap?.agentConnected, true);
+
+  await new Promise((r) => setTimeout(r, 55));
+  (registry as unknown as { sweep(): void }).sweep();
+
+  const offlineSnap = registry.get('S_TOUCH');
+  assert.equal(offlineSnap?.status, 'OFFLINE');
+  assert.equal(offlineSnap?.agentConnected, false);
+  assert.equal(offlineSnap?.screenOn, false);
+});

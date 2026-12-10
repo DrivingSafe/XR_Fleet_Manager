@@ -149,7 +149,7 @@ wsHttpServer.on('error', (err: NodeJS.ErrnoException) => {
 });
 const wss = new WebSocketServer({ server: wsHttpServer, perMessageDeflate: false });
 const dashboards = new Set<WebSocket>();
-const alive = new WeakMap<WebSocket, boolean>();
+const missedPings = new WeakMap<WebSocket, number>();
 
 function pushToDashboards(msg: DashboardMessage): void {
   const text = JSON.stringify(msg);
@@ -270,8 +270,11 @@ wss.on('connection', (ws, req) => {
   req.socket.setNoDelay(true);
   req.socket.setKeepAlive(true, 15_000);
   const isDashboard = (req.url ?? '').startsWith('/dashboard');
-  alive.set(ws, true);
-  ws.on('pong', () => alive.set(ws, true));
+  missedPings.set(ws, 0);
+  ws.on('pong', () => {
+    missedPings.set(ws, 0);
+    if (!isDashboard) registry.touchBySocket(ws);
+  });
 
   if (isDashboard) {
     if (dashboardStopTimer) {
@@ -306,6 +309,7 @@ wss.on('connection', (ws, req) => {
 
   log(`[ws] agent socket opened from ${req.socket.remoteAddress}`);
   ws.on('message', (data, isBinary) => {
+    missedPings.set(ws, 0);
     if (isBinary) {
       const buf = Buffer.isBuffer(data)
         ? data
@@ -314,6 +318,7 @@ wss.on('connection', (ws, req) => {
           : Buffer.from(data);
       const serial = parseBinaryFrameSerial(buf);
       if (!serial) return;
+      registry.touchBySocket(ws);
       lastFrameAtBySerial.set(serial, Date.now());
       mirrorRetryState.delete(serial);
       adbMirror.notifyAgentFrame(serial);
@@ -330,6 +335,7 @@ wss.on('connection', (ws, req) => {
     if (msg.type === 'TELEMETRY') {
       registry.upsertTelemetry(msg, ws);
     } else if (msg.type === 'FRAME') {
+      registry.touchBySocket(ws);
       lastFrameAtBySerial.set(msg.serial, Date.now());
       mirrorRetryState.delete(msg.serial);
       adbMirror.notifyAgentFrame(msg.serial);
@@ -341,6 +347,7 @@ wss.on('connection', (ws, req) => {
         );
       }
     } else {
+      registry.touchBySocket(ws);
       log(`[ws] ACK ${msg.serial} ${msg.action} ${msg.status}: ${msg.message}`);
       router.handleAck(msg);
     }
@@ -349,10 +356,11 @@ wss.on('connection', (ws, req) => {
   ws.on('error', () => registry.detachSocket(ws));
 });
 
-// 반개방(half-open) 소켓 정리: 10초마다 ping, 직전 ping 에 pong 이 없으면 terminate
+// 반개방(half-open) 소켓 정리: 10초마다 ping, 연속 2회(20초+) 무응답 시 terminate
 setInterval(() => {
   for (const ws of wss.clients) {
-    if (alive.get(ws) === false) {
+    const missed = missedPings.get(ws) ?? 0;
+    if (missed >= 2) {
       try {
         ws.terminate();
       } catch {
@@ -360,7 +368,7 @@ setInterval(() => {
       }
       continue;
     }
-    alive.set(ws, false);
+    missedPings.set(ws, missed + 1);
     try {
       ws.ping();
     } catch {
