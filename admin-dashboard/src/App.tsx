@@ -118,6 +118,7 @@ export default function App() {
     lastRun,
     error,
     provisionProgress,
+    apkProgress,
     mirrorStatuses,
     sendCommand,
     fetchInstalledApps,
@@ -128,6 +129,7 @@ export default function App() {
     clearFrames,
     dismissResult,
     clearProvisionProgress,
+    clearApkProgress,
   } = useQuestSocket();
   const { status: adbStatus, byIp: adbByIp, refresh: refreshAdb } = useAdbStatus(API_URL, connected);
   const now = useNow(2000);
@@ -1186,9 +1188,9 @@ export default function App() {
                       ? 'bg-emerald-500/20 text-emerald-300 ring-emerald-400/50 hover:bg-emerald-500/30'
                       : 'bg-slate-800 text-emerald-300 ring-slate-700 hover:bg-slate-700'
                   }`}
-                  title="USB 연결 및 무선 ADB 기기 전체에 APK를 병렬 설치하거나 Agent를 무선 업데이트합니다"
+                  title="게임·교육용 APK 일괄 설치 및 Quest Agent 원격 일괄 업데이트"
                 >
-                  📦 APK 배포{outdatedAgentCount > 0 ? ` · Agent(${outdatedAgentCount})` : ''}
+                  📦 APK 설치 · Agent 업데이트{outdatedAgentCount > 0 ? ` (${outdatedAgentCount})` : ''}
                 </button>
                 <button
                   type="button"
@@ -1586,6 +1588,8 @@ export default function App() {
           selected={selected}
           usbReadyCount={readyUsbDevices.length}
           latestAgentVersion={latestAgentVersion}
+          apkProgress={apkProgress}
+          onClearApkProgress={clearApkProgress}
           onInstalled={() => {
             void refreshAdb(true);
             void handleFetchApps();

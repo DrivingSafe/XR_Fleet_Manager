@@ -102,6 +102,7 @@ export default function UsbProvisionModal({
 }: Props) {
   const aliasInputRef = useRef<HTMLInputElement | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [hideCompleted, setHideCompleted] = useState(false);
 
   useEffect(() => {
     if (!provisioning || !provisionStartedAt) {
@@ -124,12 +125,16 @@ export default function UsbProvisionModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [provisioning, onClose]);
 
+  const isDeviceCompleted = (u: AdbUsbDevice) => {
+    if (u.state !== 'device') return false;
+    const ex = deviceMap.get(u.serial);
+    return Boolean(ex && ex.agentConnected && (latestAgentVersion === '' || ex.agentVersion === latestAgentVersion));
+  };
   const readyUsbDevices = usbDevices.filter((u) => u.state === 'device');
   const unauthUsbDevices = usbDevices.filter((u) => u.state !== 'device');
-  const actionableUsbDevices = readyUsbDevices.filter((u) => {
-    const ex = deviceMap.get(u.serial);
-    return !ex || !ex.agentConnected || (latestAgentVersion !== '' && ex.agentVersion !== latestAgentVersion);
-  });
+  const actionableUsbDevices = readyUsbDevices.filter((u) => !isDeviceCompleted(u));
+  const completedUsbCount = readyUsbDevices.length - actionableUsbDevices.length;
+  const displayedUsbDevices = hideCompleted ? usbDevices.filter((u) => !isDeviceCompleted(u)) : usbDevices;
 
   const selectedUsb = readyUsbDevices.find((u) => u.serial === provisionSerial) ?? readyUsbDevices[0];
   const selectedExisting = selectedUsb ? deviceMap.get(selectedUsb.serial) : undefined;
@@ -237,6 +242,24 @@ export default function UsbProvisionModal({
                   등록·갱신 필요 {actionableUsbDevices.length}대
                 </span>
               )}
+              {completedUsbCount > 0 && (
+                <>
+                  <span className="rounded bg-emerald-400/15 px-2 py-0.5 text-emerald-300 ring-1 ring-emerald-400/30">
+                    완료(분리가능) {completedUsbCount}대
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setHideCompleted((v) => !v)}
+                    className={`ml-auto rounded px-2 py-0.5 text-[11px] font-medium ring-1 transition ${
+                      hideCompleted
+                        ? 'bg-sky-500/20 text-sky-200 ring-sky-400/40'
+                        : 'bg-slate-900 text-slate-300 ring-slate-700 hover:bg-slate-800'
+                    }`}
+                  >
+                    {hideCompleted ? '전체 보기' : '미완료만 보기'}
+                  </button>
+                </>
+              )}
             </div>
 
             {usbDevices.length === 0 ? (
@@ -251,16 +274,28 @@ export default function UsbProvisionModal({
                   인식이 계속 안 되면 위 [ADB 재시작] 후 케이블을 다시 꽂아보세요.
                 </div>
               </div>
+            ) : displayedUsbDevices.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2.5 rounded-lg border border-dashed border-emerald-500/35 bg-emerald-500/5 px-4 py-8 text-center text-[13px] text-emerald-200">
+                <div>연결된 USB 기기 {usbDevices.length}대가 모두 등록 완료되었습니다.</div>
+                <div className="text-xs text-emerald-300/80">이제 USB 케이블을 분리하셔도 무선으로 연결이 유지됩니다.</div>
+                <button
+                  type="button"
+                  onClick={() => setHideCompleted(false)}
+                  className="rounded-md bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
+                >
+                  완료 기기 포함 전체 보기
+                </button>
+              </div>
             ) : (
               <ul className="flex max-h-[420px] flex-col gap-1.5 overflow-y-auto pr-0.5">
-                {usbDevices.map((u) => {
+                {displayedUsbDevices.map((u) => {
                   const ex = deviceMap.get(u.serial);
                   const isReady = u.state === 'device';
                   const isSelected = isReady && selectedUsb?.serial === u.serial;
                   const isRunningThis = provisioning && activeRunSerial === u.serial;
                   const batchDone = batchCompletedMap.get(u.serial);
 
-                  let badgeText = '연결 완료';
+                  let badgeText = '연결 완료 · 분리 가능';
                   let badgeClass = 'bg-emerald-400/15 text-emerald-300 ring-emerald-400/30';
                   let actionText = '재등록';
 

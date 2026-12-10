@@ -152,6 +152,7 @@ export const OFFLINE_WIFI_SHELL =
   'settings put global network_recommendations_enabled 0; ' +
   'settings put global wifi_connected_mac_randomization_enabled 0; ' +
   'settings put global private_dns_mode off; ' +
+  'settings put global adb_allowed_connection_time 0; ' +
   'cmd wifi set-scan-always-available disabled >/dev/null 2>&1 || true; ' +
   'cmd wifi force-low-latency-mode enabled >/dev/null 2>&1 || true; ' +
   'cmd wifi force-hi-perf-mode enabled >/dev/null 2>&1 || true; ' +

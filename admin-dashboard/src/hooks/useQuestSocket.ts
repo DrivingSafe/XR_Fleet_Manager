@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  ApkInstallProgressEvent,
   CommandRequest,
   DashboardMessage,
   DeviceCommandResult,
@@ -70,6 +71,8 @@ export interface QuestSocket {
   error: string | null;
   /** 실시간 USB 등록/Wi-Fi 동기화 진행 상태 */
   provisionProgress: ProvisionProgressEvent | null;
+  /** 실시간 APK 일괄 설치 / Agent 원격 업데이트 진행 상태 */
+  apkProgress: ApkInstallProgressEvent | null;
   /** 기기별 화면 미러링 진행 단계 */
   mirrorStatuses: Record<string, MirrorStatusInfo>;
   sendCommand: (req: CommandRequest, opts?: { background?: boolean; quietResult?: boolean }) => Promise<void>;
@@ -81,6 +84,7 @@ export interface QuestSocket {
   clearFrames: (serial?: string) => void;
   dismissResult: () => void;
   clearProvisionProgress: () => void;
+  clearApkProgress: () => void;
 }
 
 /**
@@ -100,6 +104,7 @@ export function useQuestSocket(): QuestSocket {
   const [lastRun, setLastRun] = useState<CommandRun | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [provisionProgress, setProvisionProgress] = useState<ProvisionProgressEvent | null>(null);
+  const [apkProgress, setApkProgress] = useState<ApkInstallProgressEvent | null>(null);
   const [mirrorStatuses, setMirrorStatuses] = useState<Record<string, MirrorStatusInfo>>({});
   const attempt = useRef(0);
   const fgInFlightRef = useRef(0);
@@ -164,6 +169,8 @@ export function useQuestSocket(): QuestSocket {
           setLastRun({ action: msg.action, at: Date.now(), results: msg.results });
         } else if (msg.type === 'PROVISION_PROGRESS') {
           setProvisionProgress(msg.progress);
+        } else if (msg.type === 'APK_PROGRESS') {
+          setApkProgress(msg.progress);
         } else if (msg.type === 'MIRROR_STATUS') {
           setMirrorStatuses((prev) => {
             const next = { ...prev };
@@ -313,6 +320,10 @@ export function useQuestSocket(): QuestSocket {
     setProvisionProgress(null);
   }, []);
 
+  const clearApkProgress = useCallback(() => {
+    setApkProgress(null);
+  }, []);
+
   const list = useMemo(
     () => Object.values(devices).sort((a, b) => a.alias.localeCompare(b.alias, undefined, { numeric: true })),
     [devices],
@@ -326,6 +337,7 @@ export function useQuestSocket(): QuestSocket {
     lastRun,
     error,
     provisionProgress,
+    apkProgress,
     mirrorStatuses,
     sendCommand,
     fetchInstalledApps,
@@ -336,5 +348,6 @@ export function useQuestSocket(): QuestSocket {
     clearFrames,
     dismissResult,
     clearProvisionProgress,
+    clearApkProgress,
   };
 }

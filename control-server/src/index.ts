@@ -981,6 +981,7 @@ app.post(
       : undefined;
     const reinstallOnConflict = req.query.reinstall !== '0';
     const wifiConcurrency = Math.max(1, Math.min(8, Number(req.query.wifiConcurrency ?? 3) || 3));
+    const jobId = typeof req.query.jobId === 'string' && req.query.jobId.trim() ? req.query.jobId.trim() : randomUUID();
 
     const releaseUsb = wirelessAdb.pauseUsb();
     try {
@@ -1001,6 +1002,9 @@ app.post(
         selectedSerials,
         reinstallOnConflict,
         wifiConcurrency,
+        jobId,
+        label: safeName,
+        onProgress: (progress) => pushToDashboards({ type: 'APK_PROGRESS', progress }),
         wsPort: WS_PORT,
         log,
       });
@@ -1035,6 +1039,7 @@ app.post(
       : undefined;
     const reinstallOnConflict = req.body?.reinstallOnConflict !== false;
     const wifiConcurrency = Math.max(1, Math.min(8, Number(req.body?.wifiConcurrency ?? 3) || 3));
+    const jobId = typeof req.body?.jobId === 'string' && req.body.jobId.trim() ? req.body.jobId.trim() : randomUUID();
 
     log(`[api] batch APK install from path '${apkPath}' (targets=${selectedSerials ? selectedSerials.length : 'ALL'})`);
     const releaseUsb = wirelessAdb.pauseUsb();
@@ -1045,6 +1050,9 @@ app.post(
         selectedSerials,
         reinstallOnConflict,
         wifiConcurrency,
+        jobId,
+        label: path.basename(apkPath),
+        onProgress: (progress) => pushToDashboards({ type: 'APK_PROGRESS', progress }),
         wsPort: WS_PORT,
         log,
       });
@@ -1072,6 +1080,7 @@ app.post(
     const selectedSerials = Array.isArray(req.body?.targets)
       ? (req.body.targets as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0)
       : undefined;
+    const jobId = typeof req.body?.jobId === 'string' && req.body.jobId.trim() ? req.body.jobId.trim() : randomUUID();
 
     log(`[api] batch Agent APK update (v${LATEST_AGENT_VERSION}, targets=${selectedSerials ? selectedSerials.length : 'ALL'})`);
     const releaseUsb = wirelessAdb.pauseUsb();
@@ -1082,6 +1091,9 @@ app.post(
         selectedSerials,
         reinstallOnConflict: true,
         isAgentUpdate: true,
+        jobId,
+        label: `Quest Agent v${LATEST_AGENT_VERSION} 원격 업데이트`,
+        onProgress: (progress) => pushToDashboards({ type: 'APK_PROGRESS', progress }),
         wsPort: WS_PORT,
         log,
       });

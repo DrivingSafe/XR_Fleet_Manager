@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react';
-import type { DeviceSnapshot } from '@protocol';
+import { useEffect, useRef, useState } from 'react';
+import type { ApkInstallProgressEvent, DeviceSnapshot } from '@protocol';
 
 export interface ApkDeviceInstallResult {
   serial: string;
@@ -27,6 +27,8 @@ interface Props {
   selected: Set<string>;
   usbReadyCount: number;
   latestAgentVersion?: string;
+  apkProgress?: ApkInstallProgressEvent | null;
+  onClearApkProgress?: () => void;
   onInstalled: () => void;
   onClose: () => void;
 }
@@ -38,6 +40,8 @@ export default function ApkDeployModal({
   selected,
   usbReadyCount,
   latestAgentVersion,
+  apkProgress,
+  onClearApkProgress,
   onInstalled,
   onClose,
 }: Props) {
@@ -50,8 +54,30 @@ export default function ApkDeployModal({
   const [wifiConcurrency, setWifiConcurrency] = useState<2 | 3 | 5>(3);
   const [installing, setInstalling] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [startedAt, setStartedAt] = useState<number | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [summary, setSummary] = useState<BatchApkInstallSummary | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!installing || !startedAt) {
+      setElapsedSec(0);
+      return;
+    }
+    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    update();
+    const t = window.setInterval(update, 500);
+    return () => window.clearInterval(t);
+  }, [installing, startedAt]);
+
+  const makeJobId = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `apk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  const liveProgress =
+    apkProgress && activeJobId && apkProgress.jobId === activeJobId ? apkProgress : null;
 
   const outdatedDevices = latestAgentVersion
     ? devices.filter((d) => d.agentConnected && d.agentVersion !== latestAgentVersion)
@@ -67,6 +93,10 @@ export default function ApkDeployModal({
 
   const runUploadInstall = () => {
     if (!file) return;
+    const jobId = makeJobId();
+    setActiveJobId(jobId);
+    setStartedAt(Date.now());
+    onClearApkProgress?.();
     setInstalling(true);
     setUploadPct(0);
     setSummary(null);
@@ -76,6 +106,7 @@ export default function ApkDeployModal({
       filename: file.name,
       reinstall: reinstall ? '1' : '0',
       wifiConcurrency: String(wifiConcurrency),
+      jobId,
     });
     if (targetSerials && targetSerials.length > 0) {
       qs.set('targets', targetSerials.join(','));
@@ -119,6 +150,10 @@ export default function ApkDeployModal({
   const runPathInstall = async () => {
     const clean = localPath.trim();
     if (!clean) return;
+    const jobId = makeJobId();
+    setActiveJobId(jobId);
+    setStartedAt(Date.now());
+    onClearApkProgress?.();
     setInstalling(true);
     setUploadPct(null);
     setSummary(null);
@@ -132,6 +167,7 @@ export default function ApkDeployModal({
           targets: targetSerials,
           reinstallOnConflict: reinstall,
           wifiConcurrency,
+          jobId,
         }),
       });
       const data = (await res.json()) as BatchApkInstallSummary;
@@ -149,6 +185,10 @@ export default function ApkDeployModal({
   };
 
   const runAgentBatchUpdate = async (onlyOutdated = false) => {
+    const jobId = makeJobId();
+    setActiveJobId(jobId);
+    setStartedAt(Date.now());
+    onClearApkProgress?.();
     setInstalling(true);
     setUploadPct(null);
     setSummary(null);
@@ -160,7 +200,7 @@ export default function ApkDeployModal({
       const res = await fetch(`${apiUrl}/api/apk/install-agent`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ targets }),
+        body: JSON.stringify({ targets, jobId }),
       });
       const data = (await res.json()) as BatchApkInstallSummary;
       if (Array.isArray(data.results)) {
@@ -189,9 +229,9 @@ export default function ApkDeployModal({
       >
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-bold text-slate-50">📦 APK 일괄 설치 (USB + 무선 ADB)</h2>
+            <h2 className="text-base font-bold text-slate-50">📦 APK 일괄 설치 · Agent 원격 업데이트</h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              USB로 꽂힌 기기는 고속 USB로, 나머지 기기는 무선 ADB(IP:5555)로 자동 분배하여 한 번에 설치합니다.
+              게임·교육용 APK 일괄 배포와 Quest Agent 원격 업데이트를 USB·무선 ADB로 한 번에 진행합니다.
             </p>
           </div>
           <button
@@ -382,8 +422,69 @@ export default function ApkDeployModal({
         </div>
 
         {installing && (
-          <div className="rounded-lg bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-300 ring-1 ring-sky-400/30">
-            ⏳ 기기별로 APK 전송 및 패키지 설치(`adb install -r -g`)를 수행 중입니다. 무선 환경과 APK 용량에 따라 수십 초~수 분이 소요될 수 있습니다…
+          <div className="flex flex-col gap-2.5 rounded-xl bg-slate-950 p-3.5 text-xs ring-1 ring-sky-400/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-sky-400" />
+                <span className="font-semibold text-sky-200">
+                  {liveProgress?.label || 'APK 전송 및 설치 진행 중…'}
+                </span>
+              </div>
+              <span className="tabular-nums text-[11px] text-slate-300">
+                {liveProgress
+                  ? `완료 ${liveProgress.completed}/${liveProgress.total}대 (${liveProgress.percent}%) · 성공 ${liveProgress.succeeded} · 실패 ${liveProgress.failed}`
+                  : '기기 목록 확인 중…'}{' '}
+                · {elapsedSec}s
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full rounded-full bg-sky-400 transition-all duration-300"
+                style={{ width: `${liveProgress?.percent ?? 8}%` }}
+              />
+            </div>
+            {liveProgress && liveProgress.devices.length > 0 && (
+              <ul className="max-h-52 divide-y divide-slate-800/80 overflow-y-auto pr-1">
+                {liveProgress.devices.map((item) => {
+                  const icon =
+                    item.phase === 'done'
+                      ? '✓'
+                      : item.phase === 'error'
+                        ? '✗'
+                        : item.phase === 'queued'
+                          ? '…'
+                          : '↻';
+                  const iconColor =
+                    item.phase === 'done'
+                      ? 'text-emerald-400'
+                      : item.phase === 'error'
+                        ? 'text-rose-400'
+                        : item.phase === 'queued'
+                          ? 'text-slate-500'
+                          : 'animate-spin text-sky-300';
+                  return (
+                    <li key={item.serial} className="flex items-center gap-2 py-1.5 text-[11px]">
+                      <span className={`w-3.5 text-center font-bold ${iconColor}`}>{icon}</span>
+                      <span className="w-24 shrink-0 truncate font-semibold text-slate-100">{item.alias}</span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-px text-[10px] font-medium ring-1 ring-inset ${
+                          item.transport === 'USB'
+                            ? 'bg-sky-400/15 text-sky-300 ring-sky-400/30'
+                            : item.transport === 'WIFI_ADB'
+                              ? 'bg-emerald-400/15 text-emerald-300 ring-emerald-400/30'
+                              : 'bg-slate-400/10 text-slate-400 ring-slate-400/20'
+                        }`}
+                      >
+                        {item.transport === 'USB' ? 'USB' : item.transport === 'WIFI_ADB' ? '무선' : '미연결'}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-slate-300" title={item.message}>
+                        {item.message}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
         )}
 

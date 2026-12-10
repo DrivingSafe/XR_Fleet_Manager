@@ -593,6 +593,36 @@ export interface MirrorStatusInfo {
   updatedAt: number;
 }
 
+export type ApkInstallPhase =
+  | 'queued'
+  | 'connecting'
+  | 'installing'
+  | 'configuring'
+  | 'done'
+  | 'error';
+
+export interface ApkInstallDeviceProgress {
+  serial: string;
+  alias: string;
+  transport: 'USB' | 'WIFI_ADB' | 'NONE';
+  phase: ApkInstallPhase;
+  message: string;
+  durationMs?: number;
+}
+
+export interface ApkInstallProgressEvent {
+  jobId: string;
+  isAgentUpdate: boolean;
+  label: string;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  percent: number;
+  devices: ApkInstallDeviceProgress[];
+  timestamp: number;
+}
+
 export type DashboardMessage =
   | { type: 'SNAPSHOT'; devices: DeviceSnapshot[] }
   | { type: 'DEVICE_UPDATE'; device: DeviceSnapshot }
@@ -607,7 +637,8 @@ export type DashboardMessage =
     }
   | { type: 'COMMAND_RESULT'; action: CommandAction; results: DeviceCommandResult[] }
   | { type: 'PROVISION_PROGRESS'; progress: ProvisionProgressEvent }
-  | { type: 'MIRROR_STATUS'; statuses: MirrorStatusInfo[] };
+  | { type: 'MIRROR_STATUS'; statuses: MirrorStatusInfo[] }
+  | { type: 'APK_PROGRESS'; progress: ApkInstallProgressEvent };
 
 export function isCommandRequest(v: unknown): v is CommandRequest {
   if (!isObj(v) || !isCommandAction(v.action)) return false;

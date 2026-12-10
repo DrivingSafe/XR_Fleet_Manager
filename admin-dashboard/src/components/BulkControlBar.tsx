@@ -304,9 +304,9 @@ export default function BulkControlBar({
             disabled={disabled}
             onClick={onOpenApkDeploy}
             className={`${btn} bg-slate-800 text-emerald-300 ring-1 ring-slate-700 hover:bg-slate-700`}
-            title="USB 및 무선 ADB 기기 전체/선택 대상에 APK 파일을 한 번에 병렬 설치"
+            title="게임·교육용 APK 일괄 설치 및 Quest Agent 원격 일괄 업데이트"
           >
-            📦 APK 설치
+            📦 APK · Agent 업데이트
           </button>
         )}
         {onOpenEnvPresets && (
