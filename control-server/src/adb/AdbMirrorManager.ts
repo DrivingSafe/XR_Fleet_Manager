@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DeviceSnapshot } from '../types/protocol';
+import type { DeviceSnapshot, MirrorStage, MirrorStatusInfo } from '../types/protocol';
 import { resolveAdbBin, type AdbExecutor } from './AdbBackupExecutor';
 
 export interface AdbFramePayload {
@@ -26,6 +26,7 @@ const JPEG_SOI = Buffer.from([0xff, 0xd8]);
 const JPEG_EOI = Buffer.from([0xff, 0xd9]);
 const SCREENCAP_FALLBACK_INTERVAL_MS = 1_500;
 const MAX_STREAM_BUF_BYTES = 2 * 1024 * 1024;
+const INITIAL_FRAME_TIMEOUT_MS = 6_000;
 const STREAM_STALL_TIMEOUT_MS = 15_000;
 const TRANSCODE_TIMEOUT_MS = 5_000;
 const ADB_CONNECT_TIMEOUT_MS = 6_000;
@@ -195,7 +196,18 @@ export class AdbMirrorManager {
     private readonly adb: AdbExecutor,
     private readonly onFrame: (frame: AdbFramePayload) => void,
     private readonly log: (msg: string) => void = () => undefined,
+    private readonly onStatus: (status: MirrorStatusInfo) => void = () => undefined,
   ) {}
+
+  private emitStatus(
+    serial: string,
+    stage: MirrorStage,
+    detail: string,
+    method?: MirrorStatusInfo['method'],
+    attempt?: number,
+  ): void {
+    this.onStatus({ serial, stage, method, detail, attempt, updatedAt: Date.now() });
+  }
 
   notifyAgentFrame(serial: string): void {
     this.agentFrameUntil.set(serial, Date.now() + AGENT_FRAME_SUPPRESS_MS);
@@ -219,6 +231,9 @@ export class AdbMirrorManager {
       // 슬립/미착용(screenOn === false) 또는 Agent 프레임 수신 중에는 무선 채널 보호를 위해 대기
       if (d.sdkConnected || suppressed || d.status !== 'ONLINE' || d.ip === '0.0.0.0' || d.screenOn === false) {
         this.stopSessionOnly(d.serial);
+        if (d.status === 'ONLINE' && d.screenOn === false) {
+          this.emitStatus(d.serial, 'sleeping', '슬립(화면 꺼짐) — 깨우면 자동 수신');
+        }
       } else {
         this.start(d.serial, d.ip, opts, idx * 250, d.deviceType, fleetSize);
         idx++;
@@ -233,6 +248,9 @@ export class AdbMirrorManager {
     const suppressed = Date.now() < (this.agentFrameUntil.get(d.serial) ?? 0);
     if (d.sdkConnected || suppressed || d.status !== 'ONLINE' || d.ip === '0.0.0.0' || d.screenOn === false) {
       if (s) this.stopSessionOnly(d.serial);
+      if (isWanted && d.status === 'ONLINE' && d.screenOn === false) {
+        this.emitStatus(d.serial, 'sleeping', '슬립(화면 꺼짐) — 깨우면 자동 수신');
+      }
       return;
     }
     if (s) {
@@ -286,18 +304,23 @@ export class AdbMirrorManager {
       })`,
     );
     if (initialDelayMs > 0) {
+      this.emitStatus(serial, 'adb_connecting', '무선 ADB 순차 연결 대기 중…');
       state.timer = setTimeout(() => {
         if (state.active) void this.loop(serial, state);
       }, initialDelayMs);
     } else {
+      this.emitStatus(serial, 'adb_connecting', '무선 ADB 연결 준비 중…');
       void this.loop(serial, state);
     }
   }
 
-  stop(serial: string): void {
+  stop(serial: string, silent = false): void {
     this.wanted.delete(serial);
     this.agentFrameUntil.delete(serial);
     this.stopSessionOnly(serial);
+    if (!silent) {
+      this.emitStatus(serial, 'idle', '모니터링 꺼짐');
+    }
   }
 
   private stopSessionOnly(serial: string): void {
@@ -349,6 +372,8 @@ export class AdbMirrorManager {
 
       const deadline = this.ffmpegBin ? Date.now() + 30_000 : Infinity;
       let consecutiveFailures = 0;
+      let sentScreencap = false;
+      this.emitStatus(serial, 'screencap_starting', '정지 화면(screencap) 방식으로 전환 중…');
       while (state.active && Date.now() < deadline) {
         try {
           const png = await this.adb.captureScreen({ serial, ip: state.ip });
@@ -363,6 +388,10 @@ export class AdbMirrorManager {
             if (!state.active) return;
             const now = Date.now();
             state.lastFrameAt = now;
+            if (!sentScreencap) {
+              sentScreencap = true;
+              this.emitStatus(serial, 'streaming', '수신 중 (ADB 캡처)', 'SCREENCAP');
+            }
             this.onFrame({
               serial,
               timestamp: now,
@@ -375,7 +404,9 @@ export class AdbMirrorManager {
           }
         } catch (e) {
           consecutiveFailures++;
+          sentScreencap = false;
           const msg = e instanceof Error ? e.message : String(e);
+          this.emitStatus(serial, 'retrying', `무선 ADB 캡처 재시도 중… (${consecutiveFailures}회)`, undefined, consecutiveFailures);
           if (consecutiveFailures >= 5) {
             this.log(`[adb-mirror] screencap failed 5 times for ${serial} (${msg}); backing off 10s`);
             consecutiveFailures = 0;
@@ -405,6 +436,7 @@ export class AdbMirrorManager {
 
     const startPipeline = (resolve: (n: number) => void) => {
       if (!state.active) return resolve(0);
+      this.emitStatus(serial, 'h264_starting', 'H.264 영상 스트림 시작 중…');
       let framesSent = 0;
       const { fps, width, height, bitRate, qscale, singleEye } = state.profile;
       const outWidth = singleEye ? Math.round(width / 2) : width;
@@ -473,11 +505,12 @@ export class AdbMirrorManager {
       let stallTimer: NodeJS.Timeout | undefined;
       const resetStallWatchdog = () => {
         if (stallTimer) clearTimeout(stallTimer);
+        const timeoutMs = framesSent === 0 ? INITIAL_FRAME_TIMEOUT_MS : STREAM_STALL_TIMEOUT_MS;
         stallTimer = setTimeout(() => {
           if (done || !state.active) return;
           this.log(`[adb-mirror] h264 stream stalled for ${serial}; restarting pipeline`);
           finish();
-        }, STREAM_STALL_TIMEOUT_MS);
+        }, timeoutMs);
       };
       resetStallWatchdog();
 
@@ -506,6 +539,9 @@ export class AdbMirrorManager {
           resetStallWatchdog();
           const now = Date.now();
           state.lastFrameAt = now;
+          if (framesSent === 1) {
+            this.emitStatus(serial, 'streaming', '수신 중 (ADB H.264)', 'H264');
+          }
           this.onFrame({
             serial,
             timestamp: now,
@@ -565,6 +601,7 @@ export class AdbMirrorManager {
         startPipeline(resolve);
         return;
       }
+      this.emitStatus(serial, 'adb_connecting', '무선 ADB 연결 중…');
       const connect = spawn(adbBin, ['connect', target], { stdio: 'ignore' });
       state.procs.push(connect);
       let connectDone = false;
@@ -581,6 +618,7 @@ export class AdbMirrorManager {
         } catch {
           /* ignore */
         }
+        this.emitStatus(serial, 'retrying', '무선 ADB 응답 지연 — 캡처 방식 전환 중…');
         resolve(0);
       }, ADB_CONNECT_TIMEOUT_MS);
       connect.on('close', () => {
@@ -595,6 +633,7 @@ export class AdbMirrorManager {
         connectDone = true;
         clearTimeout(connectTimer);
         removeConnect();
+        this.emitStatus(serial, 'retrying', '무선 ADB 연결 실패 — 캡처 방식 전환 중…');
         resolve(0);
       });
     });

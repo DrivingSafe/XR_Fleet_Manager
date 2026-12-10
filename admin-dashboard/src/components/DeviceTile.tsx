@@ -1,5 +1,5 @@
 import { memo, useSyncExternalStore } from 'react';
-import type { DeviceSnapshot } from '@protocol';
+import type { DeviceSnapshot, MirrorStatusInfo } from '@protocol';
 import type { FrameStore } from '../hooks/frameStore';
 import {
   TONE,
@@ -17,6 +17,8 @@ interface Props {
   device: DeviceSnapshot;
   frameStore: FrameStore;
   gridMirror: boolean;
+  mirrorPaused?: boolean;
+  mirrorStatus?: MirrorStatusInfo;
   latestAgentVersion?: string;
   compact?: boolean;
   essentialOnly?: boolean;
@@ -25,12 +27,16 @@ interface Props {
   now: number;
   onToggle: (serial: string) => void;
   onInspect: (serial: string) => void;
+  onToggleMirror?: (serial: string, enabled: boolean) => void;
+  onRetryMirror?: (serial: string) => void;
 }
 
 export default memo(function DeviceTile({
   device: d,
   frameStore,
   gridMirror,
+  mirrorPaused = false,
+  mirrorStatus,
   latestAgentVersion,
   compact = false,
   essentialOnly = false,
@@ -39,6 +45,8 @@ export default memo(function DeviceTile({
   now,
   onToggle,
   onInspect,
+  onToggleMirror,
+  onRetryMirror,
 }: Props) {
   const frame = useSyncExternalStore(
     (cb) => frameStore.subscribeDevice(d.serial, cb),
@@ -47,6 +55,7 @@ export default memo(function DeviceTile({
 
   const link = linkState(d, now);
   const online = link.kind === 'online';
+  const effectiveMirror = gridMirror && !mirrorPaused;
   const warns = warnReasons(d);
   const batTone = batteryTone(d.battery, d.isCharging);
   const wTone = wifiTone(d.wifiRssi);
@@ -71,6 +80,7 @@ export default memo(function DeviceTile({
     `온도: ${d.temperature.toFixed(1)}°C`,
     d.ramUsedPct !== undefined && d.ramUsedPct >= 0 ? `RAM: ${d.ramUsedPct}%` : null,
     d.foregroundPackage ? `앱: ${d.foregroundPackage}` : '앱: 대기',
+    effectiveMirror && mirrorStatus?.detail ? `미러링: ${mirrorStatus.detail}` : mirrorPaused ? '개별 모니터링 꺼짐' : null,
     d.agentConnected ? 'Agent 연결됨' : 'Agent 끊김',
   ]
     .filter(Boolean)
@@ -102,7 +112,7 @@ export default memo(function DeviceTile({
           online ? 'cursor-pointer' : '',
         ].join(' ')}
       >
-        {online && frame ? (
+        {online && effectiveMirror && frame ? (
           <FrameView frame={frame} alt={`${d.alias} 화면`} />
         ) : (
           <div
@@ -116,8 +126,41 @@ export default memo(function DeviceTile({
               </span>
             ) : link.sleeping ? (
               <span>슬립 (화면 꺼짐)</span>
-            ) : gridMirror ? (
-              <span className="animate-pulse text-slate-400">화면 수신 대기…</span>
+            ) : mirrorPaused ? (
+              <div className="flex flex-col items-center gap-1.5">
+                <span className="text-slate-400">개별 모니터링 꺼짐</span>
+                {onToggleMirror && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleMirror(d.serial, true);
+                    }}
+                    className="rounded bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700"
+                  >
+                    ▶ 화면 켜기
+                  </button>
+                )}
+              </div>
+            ) : effectiveMirror ? (
+              <div className="flex flex-col items-center gap-1">
+                <span
+                  className={`inline-flex items-center gap-1.5 font-medium ${
+                    mirrorStatus?.stage === 'retrying' || mirrorStatus?.stage === 'error'
+                      ? 'text-amber-300'
+                      : 'text-sky-300'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 animate-pulse rounded-full ${
+                      mirrorStatus?.stage === 'retrying' || mirrorStatus?.stage === 'error'
+                        ? 'bg-amber-400'
+                        : 'bg-sky-400'
+                    }`}
+                  />
+                  {mirrorStatus?.detail || '화면 수신 대기…'}
+                </span>
+              </div>
             ) : (
               <span>모니터링 꺼짐</span>
             )}
@@ -134,12 +177,12 @@ export default memo(function DeviceTile({
           </span>
         )}
 
-        {/* 우상단 경고 / 고정 배지 */}
-        {(warns.length > 0 || d.kioskLocked) && (
-          <div className="pointer-events-none absolute top-1 right-1 flex items-center gap-1">
+        {/* 우상단 경고 / 고정 배지 + 개별 모니터 제어 */}
+        {(warns.length > 0 || d.kioskLocked || (online && !essentialOnly && (onToggleMirror || onRetryMirror))) && (
+          <div className="absolute top-1 right-1 flex items-center gap-1">
             {warns.length > 0 && (
               <span
-                className={`rounded bg-amber-400/90 font-semibold text-slate-950 ${
+                className={`pointer-events-none rounded bg-amber-400/90 font-semibold text-slate-950 ${
                   compact ? 'px-1 py-px text-[9.5px]' : 'px-1.5 py-0.5 text-[10px]'
                 }`}
               >
@@ -148,12 +191,42 @@ export default memo(function DeviceTile({
             )}
             {d.kioskLocked && (
               <span
-                className={`rounded bg-slate-950/80 text-amber-300 ring-1 ring-amber-400/40 ${
+                className={`pointer-events-none rounded bg-slate-950/80 text-amber-300 ring-1 ring-amber-400/40 ${
                   compact ? 'px-1 py-px text-[9.5px]' : 'px-1.5 py-0.5 text-[10px]'
                 }`}
               >
                 🔒
               </span>
+            )}
+            {online && !essentialOnly && effectiveMirror && !frame && !link.sleeping && onRetryMirror && (
+              <button
+                type="button"
+                title="이 기기 화면 다시 연결"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRetryMirror(d.serial);
+                }}
+                className={`rounded bg-slate-950/80 text-sky-300 ring-1 ring-slate-700/80 hover:bg-slate-800 ${
+                  compact ? 'px-1 py-px text-[9.5px]' : 'px-1.5 py-0.5 text-[10px]'
+                }`}
+              >
+                ↻
+              </button>
+            )}
+            {online && !essentialOnly && onToggleMirror && (
+              <button
+                type="button"
+                title={effectiveMirror ? '이 기기 모니터링 끄기' : '이 기기 모니터링 켜기'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleMirror(d.serial, !effectiveMirror);
+                }}
+                className={`rounded bg-slate-950/80 ring-1 ring-slate-700/80 hover:bg-slate-800 ${
+                  effectiveMirror ? 'text-slate-300' : 'text-sky-300'
+                } ${compact ? 'px-1 py-px text-[9.5px]' : 'px-1.5 py-0.5 text-[10px]'}`}
+              >
+                {effectiveMirror ? '⏸' : '▶'}
+              </button>
             )}
           </div>
         )}

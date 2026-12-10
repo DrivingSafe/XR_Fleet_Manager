@@ -14,7 +14,14 @@ import { AdbMirrorManager } from './adb/AdbMirrorManager';
 import { installApkBatch, resolveBundledAgentApk } from './adb/ApkInstaller';
 import { detectHostWifi, type WifiSecurity } from './adb/HostWifi';
 import { applyWifiBatch, NetworkPresetsStore } from './adb/NetworkPresets';
-import { connectUsbDeviceWifi, pickMatchingLanIp, provisionUsbQuest, type WifiSyncOptions } from './adb/UsbProvisioner';
+import {
+  AGENT_PKG,
+  connectUsbDeviceWifi,
+  OFFLINE_WIFI_SHELL,
+  pickMatchingLanIp,
+  provisionUsbQuest,
+  type WifiSyncOptions,
+} from './adb/UsbProvisioner';
 import { WirelessAdbManager } from './adb/WirelessAdbManager';
 import { CommandRouter } from './core/CommandRouter';
 import { DeviceRegistry } from './core/DeviceRegistry';
@@ -25,6 +32,7 @@ import {
   type CommandParams,
   type DashboardMessage,
   type DeviceSnapshot,
+  type MirrorStatusInfo,
 } from './types/protocol';
 
 const WS_PORT = Number(process.env.WS_PORT ?? 8080);
@@ -108,9 +116,28 @@ const FRAME_MIN_INTERVAL_MS = 30;
 const lastForwardedAt = new Map<string, number>();
 const lastFrameAtBySerial = new Map<string, number>();
 const mirrorRetryState = new Map<string, { attempts: number; lastRetryAt: number }>();
+const mirrorStatusBySerial = new Map<string, MirrorStatusInfo>();
+const lastPolicySyncBySerial = new Map<string, number>();
+
+function setMirrorStatus(info: Omit<MirrorStatusInfo, 'updatedAt'>): void {
+  const prev = mirrorStatusBySerial.get(info.serial);
+  if (
+    prev &&
+    prev.stage === info.stage &&
+    prev.method === info.method &&
+    prev.detail === info.detail &&
+    prev.attempt === info.attempt
+  ) {
+    return;
+  }
+  const entry: MirrorStatusInfo = { ...info, updatedAt: Date.now() };
+  mirrorStatusBySerial.set(info.serial, entry);
+  pushToDashboards({ type: 'MIRROR_STATUS', statuses: [entry] });
+}
 
 let desiredGridMirror: { enabled: true; params: CommandParams; enabledAt: number } | null = null;
 let inspectActiveSerial: string | null = null;
+const pausedMirrorSerials = new Set<string>();
 
 const adbMirror = new AdbMirrorManager(
   adb,
@@ -124,6 +151,7 @@ const adbMirror = new AdbMirrorManager(
     );
   },
   log,
+  (status) => setMirrorStatus(status),
 );
 registry.start();
 
@@ -183,6 +211,11 @@ function pushBinaryFrameToDashboards(packet: Buffer, serial?: string): void {
 }
 
 async function startMirrorForSingleDevice(device: DeviceSnapshot, params: CommandParams): Promise<void> {
+  if (device.screenOn === false) {
+    setMirrorStatus({ serial: device.serial, stage: 'sleeping', detail: '슬립(화면 꺼짐) — 깨우면 자동 수신' });
+    return;
+  }
+  setMirrorStatus({ serial: device.serial, stage: 'requesting_agent', detail: 'Agent 화면 캡처 요청 중…' });
   const mirrorParams: CommandParams = { ...params, enabled: true, stereo: false };
   const results = await router.dispatch({
     target: device.serial,
@@ -191,7 +224,8 @@ async function startMirrorForSingleDevice(device: DeviceSnapshot, params: Comman
   });
   const agentOk = results.some((r) => r.route === 'AGENT' && r.success);
   if (agentOk) {
-    adbMirror.stop(device.serial);
+    adbMirror.stop(device.serial, true);
+    setMirrorStatus({ serial: device.serial, stage: 'requesting_agent', detail: 'Agent 첫 프레임 수신 대기 중…' });
     return;
   }
   if (profiles.get(device.deviceType).capabilities.mirror) {
@@ -201,6 +235,8 @@ async function startMirrorForSingleDevice(device: DeviceSnapshot, params: Comman
       height: mirrorParams.height,
       quality: mirrorParams.quality,
     });
+  } else {
+    setMirrorStatus({ serial: device.serial, stage: 'error', detail: '미러링 미지원 기기' });
   }
 }
 
@@ -247,8 +283,38 @@ registry.onUpdate((device, shouldBroadcast) => {
     }, 1_000 + Math.floor(Math.random() * 2_000)).unref();
   }
 
+  // 온라인 전환 시 폐쇄망 Wi-Fi 유지 및 Light-Sleep (Deep Doze 차단) 정책을 무선 ADB로 자동 동기화
+  if (!wasOnline && isOnline && device.ip && device.ip !== '0.0.0.0') {
+    const now = Date.now();
+    const lastSync = lastPolicySyncBySerial.get(device.serial) ?? 0;
+    if (now - lastSync > 10 * 60_000) {
+      lastPolicySyncBySerial.set(device.serial, now);
+      const target = { serial: device.serial, ip: device.ip };
+      const policyShell = `dumpsys deviceidle whitelist +${AGENT_PKG} >/dev/null 2>&1 || true; ${OFFLINE_WIFI_SHELL}`;
+      setTimeout(() => {
+        void adb
+          .run(target, policyShell)
+          .then(() => log(`[wifi-policy] synced offline Wi-Fi & Light-Sleep policy on ${device.alias} (${device.ip})`))
+          .catch(() => {});
+      }, 2_200 + Math.floor(Math.random() * 2_000)).unref();
+    }
+  }
+
+  if (!isOnline) {
+    mirrorStatusBySerial.delete(device.serial);
+  } else if (desiredGridMirror?.enabled && device.screenOn === false) {
+    setMirrorStatus({ serial: device.serial, stage: 'sleeping', detail: '슬립(화면 꺼짐) — 깨우면 자동 수신' });
+  }
+
   // 모니터링이 켜진 상태에서 새로 연결되거나 재연결된 기기의 화면 미러링을 자동 시작
-  if (!wasOnline && isOnline && desiredGridMirror?.enabled && dashboards.size > 0 && !inspectActiveSerial) {
+  if (
+    !wasOnline &&
+    isOnline &&
+    desiredGridMirror?.enabled &&
+    dashboards.size > 0 &&
+    !inspectActiveSerial &&
+    !pausedMirrorSerials.has(device.serial)
+  ) {
     const mirrorSnapshot = desiredGridMirror.params;
     setTimeout(() => {
       if (!desiredGridMirror?.enabled || dashboards.size === 0 || inspectActiveSerial) return;
@@ -284,6 +350,9 @@ wss.on('connection', (ws, req) => {
     dashboards.add(ws);
     log(`[ws] dashboard connected (${dashboards.size})`);
     ws.send(JSON.stringify({ type: 'SNAPSHOT', devices: registry.list() } satisfies DashboardMessage));
+    if (mirrorStatusBySerial.size > 0) {
+      ws.send(JSON.stringify({ type: 'MIRROR_STATUS', statuses: [...mirrorStatusBySerial.values()] } satisfies DashboardMessage));
+    }
     const onDashboardGone = () => {
       if (!dashboards.delete(ws)) return;
       if (dashboards.size === 0 && !dashboardStopTimer) {
@@ -294,6 +363,8 @@ wss.on('connection', (ws, req) => {
           desiredGridMirror = null;
           inspectActiveSerial = null;
           mirrorRetryState.clear();
+          mirrorStatusBySerial.clear();
+          pausedMirrorSerials.clear();
           adbMirror.stopAll();
           if (registry.list().some((d) => d.agentConnected)) {
             log('[ws] last dashboard disconnected; stopping mirror on active devices');
@@ -321,6 +392,7 @@ wss.on('connection', (ws, req) => {
       registry.touchBySocket(ws);
       lastFrameAtBySerial.set(serial, Date.now());
       mirrorRetryState.delete(serial);
+      setMirrorStatus({ serial, stage: 'streaming', method: 'AGENT', detail: '수신 중 (Agent)' });
       adbMirror.notifyAgentFrame(serial);
       if (dashboards.size > 0) {
         pushBinaryFrameToDashboards(buf, serial);
@@ -338,6 +410,7 @@ wss.on('connection', (ws, req) => {
       registry.touchBySocket(ws);
       lastFrameAtBySerial.set(msg.serial, Date.now());
       mirrorRetryState.delete(msg.serial);
+      setMirrorStatus({ serial: msg.serial, stage: 'streaming', method: 'AGENT', detail: '수신 중 (Agent)' });
       adbMirror.notifyAgentFrame(msg.serial);
       if (dashboards.size > 0) {
         const jpeg = Buffer.from(msg.data, 'base64');
@@ -390,6 +463,7 @@ setInterval(() => {
   let recovered = 0;
   for (const d of registry.list()) {
     if (d.status !== 'ONLINE' || d.screenOn === false) continue;
+    if (pausedMirrorSerials.has(d.serial)) continue;
     if (!profiles.get(d.deviceType).capabilities.mirror) continue;
     const lastFrame = lastFrameAtBySerial.get(d.serial) ?? 0;
     if (now - lastFrame < 10_000) continue;
@@ -401,9 +475,21 @@ setInterval(() => {
     mirrorRetryState.set(d.serial, { attempts: prev.attempts + 1, lastRetryAt: now });
     if (prev.attempts === 0) {
       log(`[mirror-watchdog] retrying Agent/ADB mirror for ${d.alias} (${d.serial})`);
+      setMirrorStatus({
+        serial: d.serial,
+        stage: 'retrying',
+        detail: '응답 지연 — 화면 재요청 중…',
+        attempt: 1,
+      });
       void startMirrorForSingleDevice(d, desiredGridMirror.params);
     } else {
       log(`[mirror-watchdog] forcing ADB mirror fallback for ${d.alias} (${d.serial}, attempt=${prev.attempts + 1})`);
+      setMirrorStatus({
+        serial: d.serial,
+        stage: 'retrying',
+        detail: `ADB 캡처로 강제 전환 중… (${prev.attempts + 1}회차)`,
+        attempt: prev.attempts + 1,
+      });
       adbMirror.forceStart(d, {
         fps: desiredGridMirror.params.fps,
         width: desiredGridMirror.params.width,
@@ -954,6 +1040,19 @@ app.post(
   }),
 );
 
+app.post(
+  '/api/adb/restart',
+  asyncRoute(async (_req, res) => {
+    const release = wirelessAdb.pauseUsb();
+    try {
+      const status = await wirelessAdb.restartServer();
+      res.json({ ok: true, status });
+    } finally {
+      release();
+    }
+  }),
+);
+
 app.post('/api/adb/preview/start', (req, res) => {
   const target = typeof req.body?.target === 'string' ? req.body.target : '';
   const title = typeof req.body?.title === 'string' ? req.body.title : undefined;
@@ -989,6 +1088,7 @@ app.post(
     const targets = registry.resolveTargets(body.target);
     if (body.action === 'SET_MIRROR') {
       if (body.target === 'ALL') {
+        pausedMirrorSerials.clear();
         if (body.params?.enabled === true) {
           desiredGridMirror = { enabled: true, params: { ...body.params, stereo: false }, enabledAt: Date.now() };
           inspectActiveSerial = null;
@@ -1003,6 +1103,12 @@ app.post(
           return;
         }
       } else if (typeof body.target === 'string') {
+        mirrorRetryState.delete(body.target);
+        if (body.params?.enabled === false) {
+          pausedMirrorSerials.add(body.target);
+        } else if (body.params?.enabled === true) {
+          pausedMirrorSerials.delete(body.target);
+        }
         if (body.params?.enabled === true && (body.params?.width ?? 0) >= 960) {
           inspectActiveSerial = body.target;
         } else if (body.params?.enabled === false && inspectActiveSerial === body.target) {
@@ -1015,8 +1121,34 @@ app.post(
       return;
     }
     log(`[api] ${body.action} → ${targets.length} device(s) ${JSON.stringify(body.params ?? {})}`);
+    if (body.action === 'SET_MIRROR' && body.params?.enabled === true) {
+      for (const d of targets) {
+        if (d.status !== 'ONLINE') continue;
+        if (d.screenOn === false) {
+          setMirrorStatus({ serial: d.serial, stage: 'sleeping', detail: '슬립(화면 꺼짐) — 깨우면 자동 수신' });
+        } else {
+          setMirrorStatus({ serial: d.serial, stage: 'requesting_agent', detail: 'Agent 화면 캡처 요청 중…' });
+        }
+      }
+    }
     if (body.action === 'SET_MIRROR' && body.params?.enabled === false) {
       adbMirror.syncDevices(targets, false);
+      if (body.target === 'ALL') {
+        const cleared = targets.map((d) => ({
+          serial: d.serial,
+          stage: 'idle' as const,
+          detail: '모니터링 꺼짐',
+          updatedAt: Date.now(),
+        }));
+        mirrorStatusBySerial.clear();
+        if (cleared.length > 0) {
+          pushToDashboards({ type: 'MIRROR_STATUS', statuses: cleared });
+        }
+      } else {
+        for (const d of targets) {
+          setMirrorStatus({ serial: d.serial, stage: 'idle', detail: '모니터링 꺼짐' });
+        }
+      }
     }
     if (body.action === 'SET_GUARDIAN' && body.target === 'ALL') {
       autoDisableGuardian = body.params?.enabled === false;
@@ -1055,7 +1187,13 @@ app.post(
     }
     if (body.action === 'SET_MIRROR' && body.params?.enabled === true) {
       const succeeded = new Set(results.filter((r) => r.route === 'AGENT' && r.success).map((r) => r.serial));
-      for (const s of succeeded) adbMirror.stop(s);
+      for (const s of succeeded) {
+        adbMirror.stop(s, true);
+        const cur = mirrorStatusBySerial.get(s);
+        if (!cur || cur.stage !== 'streaming') {
+          setMirrorStatus({ serial: s, stage: 'requesting_agent', detail: 'Agent 첫 프레임 수신 대기 중…' });
+        }
+      }
       const fallback = targets.filter(
         (d) => !succeeded.has(d.serial) && profiles.get(d.deviceType).capabilities.mirror,
       );

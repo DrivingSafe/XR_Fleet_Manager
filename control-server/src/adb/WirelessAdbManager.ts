@@ -217,12 +217,16 @@ export class WirelessAdbManager {
 
     try {
       const out = await this.runAdb(['devices', '-l'], 8_000);
-      for (const raw of out.split(/\r?\n/).slice(1)) {
+      const lines = out.split(/\r?\n/);
+      const headerIdx = lines.findIndex((l) => /^List of devices attached/i.test(l.trim()));
+      const deviceLines = headerIdx >= 0 ? lines.slice(headerIdx + 1) : lines;
+      for (const raw of deviceLines) {
         const line = raw.trim();
-        if (!line) continue;
+        if (!line || line.startsWith('*') || /^List of devices attached/i.test(line)) continue;
         const parts = line.split(/\s+/);
         const id = parts[0];
         const state = parts[1] ?? 'unknown';
+        if (!id || !state || state === 'unknown') continue;
         const modelMatch = line.match(/model:(\S+)/);
         const model = modelMatch ? modelMatch[1].replace(/_/g, ' ') : 'Quest';
 
@@ -246,6 +250,19 @@ export class WirelessAdbManager {
     this.cachedStatus = res;
     this.cachedStatusAt = Date.now();
     return res;
+  }
+
+  /** USB 기기가 인식되지 않을 때 PC ADB 서버를 재시작하고 즉시 재스캔한다. */
+  async restartServer(): Promise<WirelessAdbStatus> {
+    this.log('[adb] restarting local ADB server...');
+    await this.runAdb(['kill-server'], 6_000).catch(() => '');
+    await new Promise((r) => setTimeout(r, 400));
+    await this.runAdb(['start-server'], 10_000).catch(() => '');
+    this.cachedStatus = null;
+    this.autoDone.clear();
+    this.autoRetryAfter.clear();
+    this.ipConnectAttemptAt.clear();
+    return this.getStatus(true);
   }
 
   async connectUsbWireless(requestedSerial?: string): Promise<ConnectResult> {

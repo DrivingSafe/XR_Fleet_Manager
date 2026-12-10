@@ -54,6 +54,7 @@ function hasMeaningfulChange(a: DeviceSnapshot, b: DeviceSnapshot): boolean {
  */
 export class DeviceRegistry extends EventEmitter {
   private readonly entries = new Map<string, Entry>();
+  private readonly detachTimers = new Map<string, NodeJS.Timeout>();
   private sweeper: NodeJS.Timeout | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
 
@@ -61,9 +62,18 @@ export class DeviceRegistry extends EventEmitter {
     private readonly offlineMs: number = DEVICE_OFFLINE_TIMEOUT_MS,
     private readonly persistPath?: string,
     private readonly profiles?: DeviceProfileRegistry,
+    private readonly detachGraceMs: number = 4_000,
   ) {
     super();
     this.loadPersisted();
+  }
+
+  private clearDetachTimer(serial: string): void {
+    const t = this.detachTimers.get(serial);
+    if (t) {
+      clearTimeout(t);
+      this.detachTimers.delete(serial);
+    }
   }
 
   start(): void {
@@ -75,6 +85,8 @@ export class DeviceRegistry extends EventEmitter {
   stop(): void {
     if (this.sweeper) clearInterval(this.sweeper);
     this.sweeper = null;
+    for (const t of this.detachTimers.values()) clearTimeout(t);
+    this.detachTimers.clear();
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -89,6 +101,7 @@ export class DeviceRegistry extends EventEmitter {
   /** TELEMETRY 반영. 같은 serial 이 새 소켓으로 접속하면 이전 소켓은 닫는다. */
   upsertTelemetry(msg: TelemetryMessage, socket: WebSocket): DeviceSnapshot {
     const { device: d, appState: a } = msg;
+    this.clearDetachTimer(d.serial);
     const prev = this.entries.get(d.serial);
     const now = Date.now();
 
@@ -160,19 +173,37 @@ export class DeviceRegistry extends EventEmitter {
     }
   }
 
-  /** 소켓이 끊기면 해당 기기를 즉시 OFFLINE 처리 (타임아웃 10초를 기다리지 않음) */
+  /** 소켓이 끊기면 짧은 재연결 유예(기본 4초) 후 여전히 미연결일 때만 OFFLINE 전환 */
   detachSocket(socket: WebSocket): void {
     for (const entry of this.entries.values()) {
       if (entry.socket !== socket) continue;
       entry.socket = null;
-      entry.snapshot = { ...entry.snapshot, status: 'OFFLINE', agentConnected: false, screenOn: false };
-      entry.lastBroadcastAt = Date.now();
-      this.emit('update', entry.snapshot, true);
+      const serial = entry.snapshot.serial;
+      if (this.detachGraceMs <= 0) {
+        entry.snapshot = { ...entry.snapshot, status: 'OFFLINE', agentConnected: false, screenOn: false };
+        entry.lastBroadcastAt = Date.now();
+        this.emit('update', entry.snapshot, true);
+        continue;
+      }
+      this.clearDetachTimer(serial);
+      const timer = setTimeout(() => {
+        this.detachTimers.delete(serial);
+        const cur = this.entries.get(serial);
+        if (!cur || cur.socket !== null) return;
+        if (cur.snapshot.status === 'ONLINE' || cur.snapshot.agentConnected) {
+          cur.snapshot = { ...cur.snapshot, status: 'OFFLINE', agentConnected: false, screenOn: false };
+          cur.lastBroadcastAt = Date.now();
+          this.emit('update', cur.snapshot, true);
+        }
+      }, this.detachGraceMs);
+      timer.unref();
+      this.detachTimers.set(serial, timer);
     }
   }
 
   /** 전원 종료/재부팅 등 명령 직후 해당 기기를 즉시 OFFLINE 처리 */
   markOffline(serial: string): void {
+    this.clearDetachTimer(serial);
     const entry = this.entries.get(serial);
     if (!entry) return;
     if (entry.socket) {
@@ -220,6 +251,7 @@ export class DeviceRegistry extends EventEmitter {
   }
 
   remove(serial: string): boolean {
+    this.clearDetachTimer(serial);
     const entry = this.entries.get(serial);
     if (!entry) return false;
     try {

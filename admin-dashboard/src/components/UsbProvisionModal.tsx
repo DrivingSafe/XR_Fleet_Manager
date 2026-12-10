@@ -52,6 +52,8 @@ interface Props {
   savedWifiPresets: WifiPresetItem[];
   onSelectWifiPreset: (preset: WifiPresetItem) => void;
   onRefreshUsb: () => void;
+  onRestartAdb?: () => void;
+  restartingAdb?: boolean;
   onLoadHostWifi: () => void;
   onSyncWifiOnly: () => void;
   onProvisionOne: (targetSerial?: string) => void;
@@ -90,6 +92,8 @@ export default function UsbProvisionModal({
   savedWifiPresets,
   onSelectWifiPreset,
   onRefreshUsb,
+  onRestartAdb,
+  restartingAdb = false,
   onLoadHostWifi,
   onSyncWifiOnly,
   onProvisionOne,
@@ -193,14 +197,27 @@ export default function UsbProvisionModal({
                   연결된 USB 인식 기기 ({usbDevices.length}대)
                 </span>
               </div>
-              <button
-                type="button"
-                disabled={provisioning}
-                onClick={onRefreshUsb}
-                className="rounded-md bg-slate-800 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700 disabled:opacity-40"
-              >
-                ↻ 다시 스캔
-              </button>
+              <div className="flex items-center gap-1.5">
+                {onRestartAdb && (
+                  <button
+                    type="button"
+                    disabled={provisioning || restartingAdb}
+                    onClick={onRestartAdb}
+                    title="USB 인식이 안 될 때 PC ADB 서버를 재시작하고 다시 스캔합니다"
+                    className="rounded-md bg-slate-800 px-2 py-1 text-xs font-medium text-amber-300 ring-1 ring-slate-700 hover:bg-slate-700 disabled:opacity-40"
+                  >
+                    {restartingAdb ? 'ADB 재시작 중…' : 'ADB 재시작'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={provisioning || restartingAdb}
+                  onClick={onRefreshUsb}
+                  className="rounded-md bg-slate-800 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700 disabled:opacity-40"
+                >
+                  ↻ 다시 스캔
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -223,10 +240,16 @@ export default function UsbProvisionModal({
             </div>
 
             {usbDevices.length === 0 ? (
-              <div className="grid flex-1 place-items-center rounded-lg border border-dashed border-slate-800 px-4 py-10 text-center text-[13px] font-normal text-slate-400">
-                USB 케이블로 연결된 기기가 없습니다.
-                <br />
-                케이블을 꽂은 뒤 위 [↻ 다시 스캔]을 눌러주세요.
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-800 px-4 py-7 text-center text-[13px] font-normal text-slate-400">
+                <div>USB 케이블로 연결된 기기가 없습니다.</div>
+                <div className="space-y-1 text-left text-xs text-slate-400">
+                  <div>1. 충전 전용이 아닌 <strong className="text-slate-200">데이터 케이블</strong>인지 확인하세요.</div>
+                  <div>2. 헤드셋을 쓰고 <strong className="text-slate-200">[USB 디버깅 허용]</strong> 팝업을 승인하세요.</div>
+                  <div>3. Meta Horizon 앱에서 <strong className="text-slate-200">개발자 모드</strong>가 켜져 있어야 합니다.</div>
+                </div>
+                <div className="text-xs text-slate-500">
+                  인식이 계속 안 되면 위 [ADB 재시작] 후 케이블을 다시 꽂아보세요.
+                </div>
               </div>
             ) : (
               <ul className="flex max-h-[420px] flex-col gap-1.5 overflow-y-auto pr-0.5">

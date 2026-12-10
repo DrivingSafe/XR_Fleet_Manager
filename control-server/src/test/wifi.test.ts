@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildWifiGuardInstallCmd,
   isConnectedToTargetSsid,
+  OFFLINE_WIFI_SHELL,
   parseConnectedWifiSsid,
   parseWifiSavedNetworks,
   shQuote,
+  STOP_WIFI_GUARD_SHELL,
 } from '../adb/UsbProvisioner';
 
 test('parseWifiSavedNetworks: 표준 Android list-networks 출력 파싱 (공백·따옴표·한글 포함)', () => {
@@ -64,4 +67,32 @@ test('shQuote: 공백·작은따옴표·특수문자가 포함된 SSID/비밀번
   const wrapped = `nohup sh -c ${shQuote(inner)} >/dev/null 2>&1 &`;
   assert.ok(wrapped.startsWith("nohup sh -c '"));
   assert.ok(wrapped.includes("'\\''"));
+});
+
+test('OFFLINE_WIFI_SHELL: 폐쇄망 Wi-Fi 절전 차단 및 Deep Doze 비활성화 명령 포함', () => {
+  assert.match(OFFLINE_WIFI_SHELL, /captive_portal_mode 0/);
+  assert.match(OFFLINE_WIFI_SHELL, /wifi_sleep_policy 2/);
+  assert.match(OFFLINE_WIFI_SHELL, /wifi_idle_ms 86400000/);
+  assert.match(OFFLINE_WIFI_SHELL, /wifi_suspend_optimizations_enabled 0/);
+  assert.match(OFFLINE_WIFI_SHELL, /dumpsys deviceidle disable deep/);
+});
+
+test('buildWifiGuardInstallCmd: 영문/한글 SSID 와 특수문자 비밀번호 안전 이스케이프 및 싱글톤 설치 명령 생성', () => {
+  const asciiCmd = buildWifiGuardInstallCmd({ ssid: "XR'Lab 5G", password: "p@ss'word!", security: 'wpa2' });
+  assert.ok(asciiCmd.startsWith(STOP_WIFI_GUARD_SHELL));
+  assert.match(asciiCmd, /umask 077/);
+  assert.match(asciiCmd, /chmod 600 \/data\/local\/tmp\/questmdm_wifi_guard\.sh/);
+  const m1 = asciiCmd.match(/printf '%s' '([^']+)'/);
+  assert.ok(m1?.[1]);
+  const decoded1 = Buffer.from(m1[1], 'base64').toString('utf8');
+  assert.match(decoded1, /questmdm_wifi_guard\.pid/);
+  assert.match(decoded1, /cmd wifi connect-network 'XR'\\''Lab 5G' wpa2 'p@ss'\\''word!'/);
+  assert.match(decoded1, /wpa3 'p@ss'\\''word!'/);
+
+  const krCmd = buildWifiGuardInstallCmd({ ssid: '실습실_5G', password: '', security: 'open' });
+  const m2 = krCmd.match(/printf '%s' '([^']+)'/);
+  assert.ok(m2?.[1]);
+  const decoded2 = Buffer.from(m2[1], 'base64').toString('utf8');
+  assert.match(decoded2, /\*"Wifi is connected"\*/);
+  assert.match(decoded2, /cmd wifi connect-network '실습실_5G' open/);
 });

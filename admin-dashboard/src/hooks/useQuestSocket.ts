@@ -4,6 +4,7 @@ import type {
   DashboardMessage,
   DeviceCommandResult,
   DeviceSnapshot,
+  MirrorStatusInfo,
   ProvisionProgressEvent,
 } from '@protocol';
 import { FrameStore } from './frameStore';
@@ -69,6 +70,8 @@ export interface QuestSocket {
   error: string | null;
   /** 실시간 USB 등록/Wi-Fi 동기화 진행 상태 */
   provisionProgress: ProvisionProgressEvent | null;
+  /** 기기별 화면 미러링 진행 단계 */
+  mirrorStatuses: Record<string, MirrorStatusInfo>;
   sendCommand: (req: CommandRequest, opts?: { background?: boolean; quietResult?: boolean }) => Promise<void>;
   fetchInstalledApps: (serial: string) => Promise<InstalledApp[]>;
   provisionUsb: (alias?: string, serial?: string, wifi?: WifiProvisionInput, jobId?: string) => Promise<ProvisionResult>;
@@ -97,6 +100,7 @@ export function useQuestSocket(): QuestSocket {
   const [lastRun, setLastRun] = useState<CommandRun | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [provisionProgress, setProvisionProgress] = useState<ProvisionProgressEvent | null>(null);
+  const [mirrorStatuses, setMirrorStatuses] = useState<Record<string, MirrorStatusInfo>>({});
   const attempt = useRef(0);
   const fgInFlightRef = useRef(0);
   const quietUntilRef = useRef<{ action: CommandRequest['action']; until: number } | null>(null);
@@ -160,6 +164,15 @@ export function useQuestSocket(): QuestSocket {
           setLastRun({ action: msg.action, at: Date.now(), results: msg.results });
         } else if (msg.type === 'PROVISION_PROGRESS') {
           setProvisionProgress(msg.progress);
+        } else if (msg.type === 'MIRROR_STATUS') {
+          setMirrorStatuses((prev) => {
+            const next = { ...prev };
+            for (const s of msg.statuses) {
+              if (s.stage === 'idle') delete next[s.serial];
+              else next[s.serial] = s;
+            }
+            return next;
+          });
         }
       };
       ws.onclose = () => {
@@ -313,6 +326,7 @@ export function useQuestSocket(): QuestSocket {
     lastRun,
     error,
     provisionProgress,
+    mirrorStatuses,
     sendCommand,
     fetchInstalledApps,
     provisionUsb,

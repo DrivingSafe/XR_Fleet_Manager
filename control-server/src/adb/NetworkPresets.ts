@@ -8,6 +8,7 @@ import type { DeviceSnapshot } from '../types/protocol';
 import { resolveAdbBin } from './AdbBackupExecutor';
 import type { WifiSecurity } from './HostWifi';
 import {
+  buildWifiGuardInstallCmd,
   connectUsbDeviceWifi,
   forgetWifiNetworks,
   listLanIps,
@@ -15,6 +16,7 @@ import {
   OFFLINE_WIFI_SHELL,
   parseConnectedWifiSsid,
   shQuote,
+  STOP_WIFI_GUARD_SHELL,
   type WifiSyncOptions,
 } from './UsbProvisioner';
 
@@ -509,9 +511,6 @@ export async function applyWifiBatch(opts: {
         ];
         for (const w of validWifis) {
           saveCmds.push(`${buildWifiShellCmd('add-network', w)} >/dev/null 2>&1 || true`);
-          if (w.password && (w.security ?? 'wpa2') === 'wpa2') {
-            saveCmds.push(`${buildWifiShellCmd('add-network', { ...w, security: 'wpa3' })} >/dev/null 2>&1 || true`);
-          }
         }
         await runAdb(adb, ['-s', targetId, 'shell', saveCmds.join('; ')], 12_000);
 
@@ -559,10 +558,6 @@ export async function applyWifiBatch(opts: {
 
         const saved = await listSavedWifiNetworks(adb, targetId);
         const primaryAdd = buildWifiShellCmd('add-network', primary);
-        const primaryAddAlt =
-          primary.password && (primary.security ?? 'wpa2') === 'wpa2'
-            ? buildWifiShellCmd('add-network', { ...primary, security: 'wpa3' })
-            : null;
         const primaryConnect = buildWifiShellCmd('connect-network', primary);
         const wpa3Fallback =
           primary.password && (primary.security ?? 'wpa2') === 'wpa2'
@@ -578,8 +573,8 @@ export async function applyWifiBatch(opts: {
         }
         innerSteps.push('cmd wifi start-scan >/dev/null 2>&1 || true', 'sleep 0.6');
         innerSteps.push(`${primaryAdd} >/dev/null 2>&1 || true`);
-        if (primaryAddAlt) innerSteps.push(`${primaryAddAlt} >/dev/null 2>&1 || true`);
         innerSteps.push(wpa3Fallback ? `${primaryConnect} || ${wpa3Fallback}` : primaryConnect);
+        innerSteps.push(lockWifi ? buildWifiGuardInstallCmd({ ...primary, lockWifi: true }) : STOP_WIFI_GUARD_SHELL);
 
         const bgSwitch = `nohup sh -c ${shQuote(innerSteps.join('; '))} >/dev/null 2>&1 &`;
         await runAdb(adb, ['-s', targetId, 'shell', bgSwitch], 6_000);

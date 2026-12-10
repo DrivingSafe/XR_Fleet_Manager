@@ -118,6 +118,7 @@ export default function App() {
     lastRun,
     error,
     provisionProgress,
+    mirrorStatuses,
     sendCommand,
     fetchInstalledApps,
     provisionUsb,
@@ -136,6 +137,8 @@ export default function App() {
     () => readStorage<'on' | 'off'>(MIRROR_KEY, ['on', 'off'], 'on') === 'on',
   );
   const autoResumedMirror = useRef(false);
+  const [pausedMirrorSerials, setPausedMirrorSerials] = useState<Set<string>>(new Set());
+  const [restartingAdb, setRestartingAdb] = useState(false);
   const [inspectSerial, setInspectSerial] = useState<string | null>(null);
   const [showAddGuide, setShowAddGuide] = useState(false);
   const [showApkDeploy, setShowApkDeploy] = useState(false);
@@ -426,6 +429,7 @@ export default function App() {
   const toggleGridMirror = () => {
     const next = !gridMirror;
     setGridMirror(next);
+    setPausedMirrorSerials(new Set());
     if (!next) clearFrames();
     void sendCommand({
       target: 'ALL',
@@ -433,6 +437,65 @@ export default function App() {
       params: next ? { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false } : { enabled: false },
     });
   };
+
+  const toggleDeviceMirror = useCallback(
+    (serial: string, enabled: boolean) => {
+      if (!gridMirror && enabled) {
+        setPausedMirrorSerials(new Set(devices.filter((d) => d.serial !== serial).map((d) => d.serial)));
+        setGridMirror(true);
+      } else {
+        setPausedMirrorSerials((prev) => {
+          const next = new Set(prev);
+          if (enabled) next.delete(serial);
+          else next.add(serial);
+          return next;
+        });
+      }
+      if (!enabled) clearFrames(serial);
+      void sendCommand(
+        {
+          target: serial,
+          action: 'SET_MIRROR',
+          params: enabled ? { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false } : { enabled: false },
+        },
+        { background: true, quietResult: true },
+      );
+    },
+    [clearFrames, devices, gridMirror, sendCommand, streamQuality],
+  );
+
+  const retryDeviceMirror = useCallback(
+    (serial: string) => {
+      clearFrames(serial);
+      setPausedMirrorSerials((prev) => {
+        if (!prev.has(serial)) return prev;
+        const next = new Set(prev);
+        next.delete(serial);
+        return next;
+      });
+      void sendCommand(
+        {
+          target: serial,
+          action: 'SET_MIRROR',
+          params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false },
+        },
+        { background: true, quietResult: true },
+      );
+    },
+    [clearFrames, sendCommand, streamQuality],
+  );
+
+  const handleRestartAdb = useCallback(async () => {
+    setRestartingAdb(true);
+    try {
+      await fetch(`${API_URL}/api/adb/restart`, { method: 'POST' });
+    } catch {
+      /* ignore */
+    } finally {
+      await refreshAdb(true);
+      setRestartingAdb(false);
+    }
+  }, [refreshAdb]);
 
   const openInspect = (serial: string) => {
     if (!gridMirror) clearFrames(serial);
@@ -822,6 +885,8 @@ export default function App() {
       device={d}
       frameStore={frameStore}
       gridMirror={gridMirror}
+      mirrorPaused={pausedMirrorSerials.has(d.serial)}
+      mirrorStatus={mirrorStatuses[d.serial]}
       latestAgentVersion={latestAgentVersion}
       compact={computedGrid.compact}
       essentialOnly={focusMode}
@@ -830,8 +895,53 @@ export default function App() {
       now={now}
       onToggle={toggle}
       onInspect={openInspect}
+      onToggleMirror={toggleDeviceMirror}
+      onRetryMirror={retryDeviceMirror}
     />
   );
+
+  const mirrorProgress = useMemo(() => {
+    if (!gridMirror || devices.length === 0) return null;
+    let totalAwake = 0;
+    let streamingCount = 0;
+    let sleepingCount = 0;
+    let offlineCount = 0;
+    const pending: Array<{ serial: string; alias: string; detail: string; retrying: boolean }> = [];
+    for (const d of devices) {
+      const link = linkState(d, now);
+      if (link.kind !== 'online') {
+        offlineCount++;
+        continue;
+      }
+      if (link.sleeping) {
+        sleepingCount++;
+        continue;
+      }
+      if (pausedMirrorSerials.has(d.serial)) continue;
+      totalAwake++;
+      const st = mirrorStatuses[d.serial];
+      const isStreaming = st?.stage === 'streaming' || frameStore.isFresh(d.serial, now, 15_000);
+      if (isStreaming) {
+        streamingCount++;
+      } else {
+        pending.push({
+          serial: d.serial,
+          alias: d.alias || d.serial.slice(-4),
+          detail: st?.detail || '화면 수신 준비 중…',
+          retrying: st?.stage === 'retrying' || st?.stage === 'error',
+        });
+      }
+    }
+    if (totalAwake === 0 || streamingCount >= totalAwake) return null;
+    return {
+      totalAwake,
+      streamingCount,
+      sleepingCount,
+      offlineCount,
+      pct: Math.round((streamingCount / totalAwake) * 100),
+      pending,
+    };
+  }, [gridMirror, devices, mirrorStatuses, now, frameStore, pausedMirrorSerials]);
 
   return (
     <div
@@ -1342,6 +1452,45 @@ export default function App() {
         )}
       </div>
 
+      {mirrorProgress && (
+        <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg bg-slate-900/90 px-3 py-2 text-xs ring-1 ring-sky-500/30">
+          <div className="flex items-center gap-2">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-sky-400" />
+            <span className="font-semibold text-sky-200">
+              화면 연결 {mirrorProgress.streamingCount}/{mirrorProgress.totalAwake}대 ({mirrorProgress.pct}%)
+            </span>
+          </div>
+          <div className="h-1.5 w-28 overflow-hidden rounded-full bg-slate-800">
+            <div
+              className="h-full rounded-full bg-sky-400 transition-all duration-300"
+              style={{ width: `${mirrorProgress.pct}%` }}
+            />
+          </div>
+          <span className="text-[11px] text-slate-400">
+            대기 {mirrorProgress.pending.length}
+            {mirrorProgress.sleepingCount > 0 ? ` · 슬립 ${mirrorProgress.sleepingCount}` : ''}
+            {mirrorProgress.offlineCount > 0 ? ` · 오프라인 ${mirrorProgress.offlineCount}` : ''}
+          </span>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            {mirrorProgress.pending.slice(0, 3).map((item) => (
+              <span
+                key={item.serial}
+                className={`truncate rounded px-1.5 py-0.5 text-[11px] ring-1 ${
+                  item.retrying
+                    ? 'bg-amber-500/10 text-amber-300 ring-amber-400/30'
+                    : 'bg-slate-800/90 text-slate-300 ring-slate-700'
+                }`}
+              >
+                <strong className="font-medium">{item.alias}</strong>: {item.detail}
+              </span>
+            ))}
+            {mirrorProgress.pending.length > 3 && (
+              <span className="text-[11px] text-slate-400">외 {mirrorProgress.pending.length - 3}대</span>
+            )}
+          </div>
+        </div>
+      )}
+
       <div ref={gridWrapRef} className="flex flex-1 flex-col">
         {visibleDevices.length === 0 ? (
           <div className="grid flex-1 place-items-center rounded-xl border border-dashed border-slate-700 py-24 text-slate-500">
@@ -1387,12 +1536,15 @@ export default function App() {
                       adbStatus={adbStatus}
                       adbByIp={adbByIp}
                       gridMirror={gridMirror}
+                      mirrorPaused={pausedMirrorSerials.has(d.serial)}
+                      mirrorStatus={mirrorStatuses[d.serial]}
                       latestAgentVersion={latestAgentVersion}
                       showDetails={showDetails}
                       selected={selected.has(d.serial)}
                       now={now}
                       onToggle={toggle}
                       onInspect={openInspect}
+                      onToggleMirror={toggleDeviceMirror}
                       onRename={(serial, alias) =>
                         void sendCommand({ target: serial, action: 'SET_ALIAS', params: { alias } })
                       }
@@ -1493,6 +1645,8 @@ export default function App() {
             setSyncWifiEnabled(true);
           }}
           onRefreshUsb={() => void refreshAdb(true)}
+          onRestartAdb={() => void handleRestartAdb()}
+          restartingAdb={restartingAdb}
           onLoadHostWifi={() => void loadHostWifi()}
           onSyncWifiOnly={() => void runSyncWifiOnly()}
           onProvisionOne={(serial) => void runProvision(serial)}

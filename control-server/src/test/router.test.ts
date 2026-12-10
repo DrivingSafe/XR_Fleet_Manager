@@ -280,3 +280,26 @@ test('DeviceRegistry.touchBySocket: 프레임/Pong 수신 시 오프라인 sweep
   assert.equal(offlineSnap?.agentConnected, false);
   assert.equal(offlineSnap?.screenOn, false);
 });
+
+test('DeviceRegistry.detachSocket: 짧은 재접속 유예(detachGraceMs) 내 복귀 시 ONLINE 유지, 초과 시 OFFLINE 전환', async () => {
+  const registry = new DeviceRegistry(10_000, undefined, undefined, 50);
+  const s1 = { readyState: 1, close() {}, terminate() {}, send() {} } as unknown as WebSocket;
+  const s2 = { readyState: 1, close() {}, terminate() {}, send() {} } as unknown as WebSocket;
+
+  registry.upsertTelemetry(telemetry('S_GRACE', 'Quest-Grace'), s1);
+  registry.detachSocket(s1);
+  assert.equal(registry.get('S_GRACE')?.status, 'ONLINE');
+
+  await new Promise((r) => setTimeout(r, 20));
+  registry.upsertTelemetry(telemetry('S_GRACE', 'Quest-Grace'), s2);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(registry.get('S_GRACE')?.status, 'ONLINE');
+  assert.equal(registry.get('S_GRACE')?.agentConnected, true);
+
+  registry.detachSocket(s2);
+  assert.equal(registry.get('S_GRACE')?.status, 'ONLINE');
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(registry.get('S_GRACE')?.status, 'OFFLINE');
+  assert.equal(registry.get('S_GRACE')?.agentConnected, false);
+  assert.equal(registry.get('S_GRACE')?.screenOn, false);
+});

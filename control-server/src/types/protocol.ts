@@ -547,6 +547,26 @@ export interface ProvisionProgressEvent {
   timestamp: number;
 }
 
+export type MirrorStage =
+  | 'idle'
+  | 'requesting_agent'
+  | 'adb_connecting'
+  | 'h264_starting'
+  | 'screencap_starting'
+  | 'streaming'
+  | 'sleeping'
+  | 'retrying'
+  | 'error';
+
+export interface MirrorStatusInfo {
+  serial: string;
+  stage: MirrorStage;
+  method?: 'AGENT' | 'H264' | 'SCREENCAP';
+  detail: string;
+  attempt?: number;
+  updatedAt: number;
+}
+
 export type DashboardMessage =
   | { type: 'SNAPSHOT'; devices: DeviceSnapshot[] }
   | { type: 'DEVICE_UPDATE'; device: DeviceSnapshot }
@@ -560,7 +580,8 @@ export type DashboardMessage =
       data: string;
     }
   | { type: 'COMMAND_RESULT'; action: CommandAction; results: DeviceCommandResult[] }
-  | { type: 'PROVISION_PROGRESS'; progress: ProvisionProgressEvent };
+  | { type: 'PROVISION_PROGRESS'; progress: ProvisionProgressEvent }
+  | { type: 'MIRROR_STATUS'; statuses: MirrorStatusInfo[] };
 
 export function isCommandRequest(v: unknown): v is CommandRequest {
   if (!isObj(v) || !isCommandAction(v.action)) return false;

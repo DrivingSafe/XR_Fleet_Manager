@@ -1,5 +1,5 @@
 import { memo, useSyncExternalStore } from 'react';
-import type { DeviceSnapshot } from '@protocol';
+import type { DeviceSnapshot, MirrorStatusInfo } from '@protocol';
 import type { AdbWirelessDevice, WirelessAdbStatus } from '../hooks/useAdbStatus';
 import type { FrameStore } from '../hooks/frameStore';
 import {
@@ -23,12 +23,15 @@ interface Props {
   adbStatus: WirelessAdbStatus | null;
   adbByIp: Map<string, AdbWirelessDevice>;
   gridMirror: boolean;
+  mirrorPaused?: boolean;
+  mirrorStatus?: MirrorStatusInfo;
   latestAgentVersion?: string;
   showDetails: boolean;
   selected: boolean;
   now: number;
   onToggle: (serial: string) => void;
   onInspect: (serial: string) => void;
+  onToggleMirror?: (serial: string, enabled: boolean) => void;
   onRename: (serial: string, alias: string) => void;
   onRemove: (serial: string) => void;
 }
@@ -39,12 +42,15 @@ export default memo(function DeviceCard({
   adbStatus,
   adbByIp,
   gridMirror,
+  mirrorPaused = false,
+  mirrorStatus,
   latestAgentVersion,
   showDetails,
   selected,
   now,
   onToggle,
   onInspect,
+  onToggleMirror,
   onRename,
   onRemove,
 }: Props) {
@@ -218,23 +224,40 @@ export default memo(function DeviceCard({
       )}
 
       {/* 실시간 미리보기 */}
-      {gridMirror && (
+      {(gridMirror || mirrorPaused) && (
         <div
           onClick={(e) => {
-            if (!online) return;
+            if (!online || mirrorPaused) return;
             e.stopPropagation();
             onInspect(d.serial);
           }}
           className={`relative aspect-video w-full overflow-hidden rounded-lg bg-slate-950 ring-1 ring-slate-700/80 ${
-            online ? 'hover:ring-sky-400' : ''
+            online && !mirrorPaused ? 'hover:ring-sky-400' : ''
           }`}
-          title={online ? '클릭하여 확대 보기' : undefined}
+          title={online && !mirrorPaused ? '클릭하여 확대 보기' : undefined}
         >
-          {online && frame ? (
+          {online && !mirrorPaused && frame ? (
             <FrameView frame={frame} alt={`${d.alias} 미리보기`} />
           ) : (
             <div className="grid h-full place-items-center px-2 text-center text-[11px] text-slate-500">
-              {online ? '화면 수신 대기…' : link.label}
+              {!online ? (
+                <span>{link.label}</span>
+              ) : link.sleeping ? (
+                <span>슬립 (화면 꺼짐)</span>
+              ) : mirrorPaused ? (
+                <span className="text-slate-400">개별 모니터링 꺼짐</span>
+              ) : (
+                <span
+                  className={`inline-flex items-center gap-1.5 ${
+                    mirrorStatus?.stage === 'retrying' || mirrorStatus?.stage === 'error'
+                      ? 'text-amber-300'
+                      : 'text-sky-300'
+                  }`}
+                >
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                  {mirrorStatus?.detail || '화면 수신 대기…'}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -242,19 +265,37 @@ export default memo(function DeviceCard({
 
       {/* 포그라운드 앱 */}
       <div className="text-xs">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-1.5">
           <span className="text-slate-400">실행 중</span>
           {online && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onInspect(d.serial);
-              }}
-              className="rounded px-1.5 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-sky-400/40 hover:bg-sky-400/15"
-            >
-              📺 화면 보기
-            </button>
+            <div className="flex items-center gap-1">
+              {onToggleMirror && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleMirror(d.serial, !(gridMirror && !mirrorPaused));
+                  }}
+                  className={`rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 transition ${
+                    gridMirror && !mirrorPaused
+                      ? 'text-slate-300 ring-slate-700 hover:bg-slate-800'
+                      : 'text-emerald-300 ring-emerald-400/40 hover:bg-emerald-400/15'
+                  }`}
+                >
+                  {gridMirror && !mirrorPaused ? '⏸ 끄기' : '▶ 켜기'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onInspect(d.serial);
+                }}
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-sky-300 ring-1 ring-sky-400/40 hover:bg-sky-400/15"
+              >
+                📺 화면 보기
+              </button>
+            </div>
           )}
         </div>
         <div className="break-all font-mono text-[11px] text-slate-200">{d.foregroundPackage || '—'}</div>

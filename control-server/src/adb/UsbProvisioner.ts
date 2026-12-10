@@ -123,15 +123,66 @@ async function readDeviceWifiIp(adb: string, serial: string): Promise<string | u
 export const OFFLINE_WIFI_SHELL =
   'settings put global captive_portal_mode 0; ' +
   'settings put global captive_portal_detection_enabled 0; ' +
+  'settings put global captive_portal_use_https 0; ' +
   'settings put global network_avoid_bad_wifi 0; ' +
+  'settings put global network_switch_notification_daily_limit 0; ' +
   'settings put global wifi_sleep_policy 2; ' +
+  'settings put global wifi_idle_ms 86400000; ' +
+  'settings put global wifi_suspend_optimizations_enabled 0; ' +
   'settings put global wifi_watchdog_on 0; ' +
   'settings put global wifi_networks_available_notification_on 0; ' +
   'settings put global wifi_wakeup_enabled 0; ' +
   'settings put global wifi_scan_always_enabled 0; ' +
   'settings put global wifi_poor_connection_avoidance_enabled 0; ' +
+  'settings put global private_dns_mode off; ' +
   'cmd wifi set-scan-always-available disabled >/dev/null 2>&1 || true; ' +
-  'cmd wifi force-hi-perf-mode enabled >/dev/null 2>&1 || true';
+  'cmd wifi force-low-latency-mode enabled >/dev/null 2>&1 || true; ' +
+  'cmd wifi force-hi-perf-mode enabled >/dev/null 2>&1 || true; ' +
+  'dumpsys deviceidle disable deep >/dev/null 2>&1 || true';
+
+export const STOP_WIFI_GUARD_SHELL =
+  'kill "$(cat /data/local/tmp/questmdm_wifi_guard.pid 2>/dev/null)" 2>/dev/null || true; rm -f /data/local/tmp/questmdm_wifi_guard.pid /data/local/tmp/questmdm_wifi_guard.sh';
+
+export function buildWifiGuardInstallCmd(wifi: WifiSyncOptions): string {
+  const ssid = wifi.ssid.trim();
+  const pass = wifi.password ?? '';
+  const sec: WifiSecurity = !pass ? 'open' : wifi.security ?? 'wpa2';
+  const alt: WifiSecurity | null = pass ? (sec === 'wpa2' ? 'wpa3' : 'wpa2') : null;
+  const connectPrimary =
+    sec === 'open'
+      ? `cmd wifi connect-network ${shQuote(ssid)} open >/dev/null 2>&1`
+      : `cmd wifi connect-network ${shQuote(ssid)} ${sec} ${shQuote(pass)} >/dev/null 2>&1`;
+  const connectAlt =
+    alt && pass
+      ? ` || cmd wifi connect-network ${shQuote(ssid)} ${alt} ${shQuote(pass)} >/dev/null 2>&1`
+      : '';
+  const hasNonAscii = /[^\x20-\x7e]/.test(ssid);
+  const connectedCheck = hasNonAscii
+    ? `    *\"Wifi is connected\"*) ;;`
+    : `    *'\"'${shQuote(ssid)}'\"'*|*'SSID: '${shQuote(ssid)}','*) ;;`;
+
+  const script = [
+    '#!/system/bin/sh',
+    'echo $$ > /data/local/tmp/questmdm_wifi_guard.pid',
+    'while true; do',
+    '  sleep 20',
+    '  ST=$(cmd wifi status 2>/dev/null)',
+    '  case "$ST" in',
+    connectedCheck,
+    '    *)',
+    '      cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true',
+    '      cmd wifi start-scan >/dev/null 2>&1 || true',
+    '      sleep 2',
+    `      ${connectPrimary}${connectAlt} || true`,
+    '      ;;',
+    '  esac',
+    'done',
+    '',
+  ].join('\n');
+
+  const b64 = Buffer.from(script, 'utf8').toString('base64');
+  return `${STOP_WIFI_GUARD_SHELL}; umask 077; printf '%s' '${b64}' | base64 -d > /data/local/tmp/questmdm_wifi_guard.sh && chmod 600 /data/local/tmp/questmdm_wifi_guard.sh && nohup sh /data/local/tmp/questmdm_wifi_guard.sh >/dev/null 2>&1 </dev/null &`;
+}
 
 async function applyOfflineWifiSettings(adb: string, serial: string): Promise<void> {
   await runAdb(adb, ['-s', serial, 'shell', OFFLINE_WIFI_SHELL], 5_000).catch(() => '');
@@ -335,9 +386,11 @@ export async function connectUsbDeviceWifi(
     await new Promise((r) => setTimeout(r, 800));
 
     emit(1, 30, 'wifi', `Wi-Fi '${ssid}' 연결 명령 전송 중…`, serial);
+    let activeSec: WifiSecurity = sec;
     const cmdOut = await applyTargetWifi(sec);
     if (/failed|error|unknown/i.test(cmdOut) && pass) {
       const alt: WifiSecurity = sec === 'wpa2' ? 'wpa3' : 'wpa2';
+      activeSec = alt;
       await applyTargetWifi(alt);
     }
 
@@ -358,7 +411,11 @@ export async function connectUsbDeviceWifi(
         (hasNonAscii && /Wifi is connected/i.test(statusOut) && lockWifi && i >= 3);
 
       if (ip && matchedTarget) {
-        const msg = `HMD(${serial}) Wi-Fi가 '${ssid}' (${ip})에 연결${lockWifi ? ' 및 고정' : ''}되었습니다.`;
+        const guardCmd = lockWifi
+          ? buildWifiGuardInstallCmd({ ssid, password: pass, security: activeSec, lockWifi: true })
+          : STOP_WIFI_GUARD_SHELL;
+        await runAdb(adb, ['-s', serial, 'shell', guardCmd], 6_000).catch(() => '');
+        const msg = `HMD(${serial}) Wi-Fi가 '${ssid}' (${ip})에 연결${lockWifi ? ' 및 자동 유지' : ''}되었습니다.`;
         emit(3, 100, 'done', msg, serial);
         return {
           ok: true,
@@ -371,6 +428,7 @@ export async function connectUsbDeviceWifi(
       if (!altSecurityTried && i === 6 && pass) {
         altSecurityTried = true;
         const alt: WifiSecurity = sec === 'wpa2' ? 'wpa3' : 'wpa2';
+        activeSec = alt;
         emit(2, pct, 'wifi', `Wi-Fi '${ssid}' ${alt.toUpperCase()} 방식으로 재시도 중… (${secElapsed}초/18초)`, serial);
         await applyTargetWifi(alt);
       }
@@ -388,6 +446,7 @@ export async function connectUsbDeviceWifi(
           ],
           8_000,
         ).catch(() => '');
+        activeSec = sec;
         await applyTargetWifi(sec);
       }
     }
