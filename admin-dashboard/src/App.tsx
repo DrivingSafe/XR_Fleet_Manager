@@ -4,6 +4,7 @@ import ApkDeployModal from './components/ApkDeployModal';
 import BulkControlBar from './components/BulkControlBar';
 import DeviceCard from './components/DeviceCard';
 import DeviceTile from './components/DeviceTile';
+import DiagnosticsModal from './components/DiagnosticsModal';
 import EnvPresetModal, { type PresetsSnapshot, type WifiPresetItem } from './components/EnvPresetModal';
 import GridControl from './components/GridControl';
 import GroupSection from './components/GroupSection';
@@ -145,6 +146,7 @@ export default function App() {
   const [showAddGuide, setShowAddGuide] = useState(false);
   const [showApkDeploy, setShowApkDeploy] = useState(false);
   const [showEnvPresets, setShowEnvPresets] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [savedWifiPresets, setSavedWifiPresets] = useState<WifiPresetItem[]>([]);
   const [newAlias, setNewAlias] = useState('');
   const [provisionSerial, setProvisionSerial] = useState('');
@@ -506,14 +508,20 @@ export default function App() {
     if (gridMirror) {
       const others = devices.filter((d) => d.serial !== serial && d.status === 'ONLINE').map((d) => d.serial);
       if (others.length > 0) {
-        void sendCommand({ target: others, action: 'SET_MIRROR', params: { enabled: false } });
+        void sendCommand(
+          { target: others, action: 'SET_MIRROR', params: { enabled: false } },
+          { background: true, quietResult: true },
+        );
       }
     }
-    void sendCommand({
-      target: serial,
-      action: 'SET_MIRROR',
-      params: { ...INSPECT_MIRROR_PRESETS[streamQuality], stereo: false },
-    });
+    void sendCommand(
+      {
+        target: serial,
+        action: 'SET_MIRROR',
+        params: { ...INSPECT_MIRROR_PRESETS[streamQuality], stereo: false },
+      },
+      { background: true, quietResult: true },
+    );
   };
 
   const closeInspect = () => {
@@ -522,20 +530,30 @@ export default function App() {
     setInspectSerial(null);
     if (!gridMirror) clearFrames(serial);
     if (gridMirror) {
+      const target: string | string[] =
+        pausedMirrorSerials.size > 0
+          ? devices
+              .filter((d) => d.status === 'ONLINE' && !pausedMirrorSerials.has(d.serial))
+              .map((d) => d.serial)
+          : 'ALL';
+      if (Array.isArray(target) && target.length === 0) return;
       void sendCommand(
         {
-          target: 'ALL',
+          target,
           action: 'SET_MIRROR',
           params: { ...GRID_MIRROR_PRESETS[streamQuality], stereo: false },
         },
         { background: true, quietResult: true },
       );
     } else {
-      void sendCommand({
-        target: serial,
-        action: 'SET_MIRROR',
-        params: { enabled: false },
-      });
+      void sendCommand(
+        {
+          target: serial,
+          action: 'SET_MIRROR',
+          params: { enabled: false },
+        },
+        { background: true, quietResult: true },
+      );
     }
   };
 
@@ -1200,6 +1218,14 @@ export default function App() {
                 >
                   📡 망·PC 프리셋{savedWifiPresets.length > 0 ? ` (${savedWifiPresets.length})` : ''}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDiagnostics(true)}
+                  className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-rose-300 ring-1 ring-slate-700 transition hover:bg-slate-700"
+                  title="시스템 진단·이상 기기 원인·실시간 서버 로그 확인 및 원클릭 복구"
+                >
+                  🩺 진단
+                </button>
                 <div className="flex rounded-md bg-slate-950/70 p-0.5 ring-1 ring-slate-800">
                   {(['navy', 'light', 'dark'] as const).map((t) => (
                     <button
@@ -1575,6 +1601,8 @@ export default function App() {
           device={inspectedDevice}
           frameStore={frameStore}
           busy={busy}
+          mirrorStatus={mirrorStatuses[inspectedDevice.serial]}
+          onRetryMirror={retryDeviceMirror}
           onSend={(req, opts) => void sendCommand({ ...req, target: inspectedDevice.serial }, opts)}
           onClose={closeInspect}
         />
@@ -1613,6 +1641,14 @@ export default function App() {
             setShowEnvPresets(false);
             void refreshSavedPresets();
           }}
+        />
+      )}
+
+      {showDiagnostics && (
+        <DiagnosticsModal
+          apiUrl={API_URL}
+          onHealed={() => void refreshAdb(true)}
+          onClose={() => setShowDiagnostics(false)}
         />
       )}
 

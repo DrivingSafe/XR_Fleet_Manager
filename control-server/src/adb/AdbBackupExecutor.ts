@@ -91,7 +91,7 @@ export class AdbBackupExecutor implements AdbExecutor {
   private readonly devicePort: number;
   private readonly timeoutMs: number;
   private readonly maxConcurrent: number;
-  private readonly maxScreencapConcurrent = 2;
+  private readonly maxScreencapConcurrent = 3;
 
   private active = 0;
   private activeScreencap = 0;
@@ -136,6 +136,11 @@ export class AdbBackupExecutor implements AdbExecutor {
 
   disconnectMirror(ip: string): void {
     this.mirrorConnected.delete(ip);
+  }
+
+  resetConnections(): void {
+    this.connectedIps.clear();
+    this.mirrorConnected.clear();
   }
 
   private enqueue<T>(ip: string, fn: () => Promise<T>, priority: 'high' | 'low'): Promise<T> {

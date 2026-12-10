@@ -20,6 +20,7 @@ import {
   buildSavedWifiGuardInstallCmd,
   buildWifiGuardInstallCmd,
   connectUsbDeviceWifi,
+  listLanIps,
   OFFLINE_WIFI_SHELL,
   parseConnectedWifiSsid,
   pickMatchingLanIp,
@@ -48,7 +49,14 @@ const ADB_DEVICE_PORT = Number(process.env.ADB_DEVICE_PORT ?? 5555);
 const ADB_SERVER_HOST = process.env.ADB_SERVER_HOST ?? '127.0.0.1';
 const ADB_SERVER_PORT = Number(process.env.ADB_SERVER_PORT ?? 5037);
 
-const log = (msg: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${msg}`);
+const SERVER_STARTED_AT = Date.now();
+const recentLogs: Array<{ ts: string; line: string }> = [];
+const log = (msg: string) => {
+  const ts = new Date().toISOString().slice(11, 23);
+  recentLogs.push({ ts, line: msg });
+  if (recentLogs.length > 200) recentLogs.shift();
+  console.log(`${ts} ${msg}`);
+};
 
 process.on('uncaughtException', (err) => {
   log(`[fatal-guard] uncaughtException (kept alive): ${err?.stack ?? err}`);
@@ -247,6 +255,53 @@ async function startMirrorForSingleDevice(device: DeviceSnapshot, params: Comman
   }
 }
 
+function cleanupDeviceState(serial: string): void {
+  adbMirror.stop(serial, true);
+  lastForwardedAt.delete(serial);
+  lastFrameAtBySerial.delete(serial);
+  mirrorRetryState.delete(serial);
+  mirrorStatusBySerial.delete(serial);
+  lastPolicySyncBySerial.delete(serial);
+  lastBatteryPollBySerial.delete(serial);
+  lastChargingBySerial.delete(serial);
+  lastOnlineBySerial.delete(serial);
+  pausedMirrorSerials.delete(serial);
+}
+
+async function syncOfflinePolicyAndGuard(
+  device: DeviceSnapshot,
+): Promise<{ policyOk: boolean; guardDeployed: boolean }> {
+  if (!device.ip || device.ip === '0.0.0.0') {
+    return { policyOk: false, guardDeployed: false };
+  }
+  const target = { serial: device.serial, ip: device.ip };
+  const policyShell =
+    `dumpsys deviceidle whitelist +${AGENT_PKG} >/dev/null 2>&1 || true; ` +
+    `${OFFLINE_WIFI_SHELL}; ` +
+    `if kill -0 "$(cat /data/local/tmp/questmdm_wifi_guard.pid 2>/dev/null)" 2>/dev/null; then echo __GUARD_ALIVE__; else echo __GUARD_DEAD__; fi; ` +
+    `cmd wifi status 2>/dev/null || true`;
+  const out = await adb.run(target, policyShell);
+  log(`[wifi-policy] synced offline Wi-Fi & Light-Sleep policy on ${device.alias} (${device.ip})`);
+  if (out.includes('__GUARD_DEAD__')) {
+    const currentSsid = parseConnectedWifiSsid(out);
+    const preset = currentSsid ? networkPresets.findWifiPresetBySsid(currentSsid) : undefined;
+    const guardCmd = preset
+      ? buildWifiGuardInstallCmd({
+          ssid: preset.ssid,
+          password: preset.password,
+          security: preset.security,
+          lockWifi: true,
+        })
+      : buildSavedWifiGuardInstallCmd(currentSsid ?? undefined);
+    await adb.run(target, guardCmd);
+    log(
+      `[wifi-guard] auto-deployed on ${device.alias} (ssid=${currentSsid ?? 'saved'}, mode=${preset ? 'credentials' : 'saved-radio-reset'})`,
+    );
+    return { policyOk: true, guardDeployed: true };
+  }
+  return { policyOk: true, guardDeployed: false };
+}
+
 let autoDisableGuardian = process.env.AUTO_DISABLE_GUARDIAN !== '0';
 let autoKeepAwake = false;
 const QUEST_KEEP_AWAKE_ON_SHELL =
@@ -314,39 +369,8 @@ registry.onUpdate((device, shouldBroadcast) => {
     const lastSync = lastPolicySyncBySerial.get(device.serial) ?? 0;
     if (now - lastSync > 10 * 60_000) {
       lastPolicySyncBySerial.set(device.serial, now);
-      const target = { serial: device.serial, ip: device.ip };
-      const policyShell =
-        `dumpsys deviceidle whitelist +${AGENT_PKG} >/dev/null 2>&1 || true; ` +
-        `${OFFLINE_WIFI_SHELL}; ` +
-        `if kill -0 "$(cat /data/local/tmp/questmdm_wifi_guard.pid 2>/dev/null)" 2>/dev/null; then echo __GUARD_ALIVE__; else echo __GUARD_DEAD__; fi; ` +
-        `cmd wifi status 2>/dev/null || true`;
       setTimeout(() => {
-        void adb
-          .run(target, policyShell)
-          .then((out) => {
-            log(`[wifi-policy] synced offline Wi-Fi & Light-Sleep policy on ${device.alias} (${device.ip})`);
-            if (out.includes('__GUARD_DEAD__')) {
-              const currentSsid = parseConnectedWifiSsid(out);
-              const preset = currentSsid ? networkPresets.findWifiPresetBySsid(currentSsid) : undefined;
-              const guardCmd = preset
-                ? buildWifiGuardInstallCmd({
-                    ssid: preset.ssid,
-                    password: preset.password,
-                    security: preset.security,
-                    lockWifi: true,
-                  })
-                : buildSavedWifiGuardInstallCmd(currentSsid ?? undefined);
-              void adb
-                .run(target, guardCmd)
-                .then(() =>
-                  log(
-                    `[wifi-guard] auto-deployed on ${device.alias} (ssid=${currentSsid ?? 'saved'}, mode=${preset ? 'credentials' : 'saved-radio-reset'})`,
-                  ),
-                )
-                .catch(() => {});
-            }
-          })
-          .catch(() => {});
+        void syncOfflinePolicyAndGuard(device).catch(() => {});
       }, 2_200 + Math.floor(Math.random() * 2_000)).unref();
     }
   }
@@ -710,9 +734,143 @@ app.delete('/api/devices/:serial', (req, res) => {
     res.status(404).json({ error: 'device not found' });
     return;
   }
+  cleanupDeviceState(req.params.serial);
   pushToDashboards({ type: 'SNAPSHOT', devices: registry.list() });
   res.json({ ok: true });
 });
+
+app.get(
+  '/api/diagnostics',
+  asyncRoute(async (_req, res) => {
+    const adbStatus = await wirelessAdb.getStatus(false);
+    const devices = registry.list();
+    const wirelessByIp = new Map(adbStatus.wirelessDevices.map((w) => [w.ip, w]));
+    const issues: Array<{ serial: string; alias: string; severity: 'error' | 'warn'; reason: string }> = [];
+
+    let online = 0;
+    let offline = 0;
+    let sleeping = 0;
+    let outdatedAgent = 0;
+    let wirelessAdbConnected = 0;
+
+    for (const d of devices) {
+      if (d.status !== 'ONLINE') {
+        offline++;
+        issues.push({ serial: d.serial, alias: d.alias, severity: 'error', reason: '오프라인 (Wi-Fi 또는 전원 꺼짐)' });
+        continue;
+      }
+      online++;
+      if (d.screenOn === false) sleeping++;
+      if (d.agentConnected && LATEST_AGENT_VERSION && d.agentVersion !== LATEST_AGENT_VERSION) {
+        outdatedAgent++;
+        issues.push({
+          serial: d.serial,
+          alias: d.alias,
+          severity: 'warn',
+          reason: `구버전 Agent (${d.agentVersion ? `v${d.agentVersion}` : '구버전'} → v${LATEST_AGENT_VERSION})`,
+        });
+      }
+      const wAdb = d.ip && d.ip !== '0.0.0.0' ? wirelessByIp.get(d.ip) : undefined;
+      if (wAdb?.state === 'device') {
+        wirelessAdbConnected++;
+      } else {
+        issues.push({
+          serial: d.serial,
+          alias: d.alias,
+          severity: 'warn',
+          reason: '무선 ADB(5555) 미연결 — 화면 폴백/원격 Wi-Fi 가드 제한',
+        });
+      }
+      if (d.wifiFreqMhz !== undefined && d.wifiFreqMhz > 0 && d.wifiFreqMhz < 3000) {
+        issues.push({
+          serial: d.serial,
+          alias: d.alias,
+          severity: 'warn',
+          reason: '2.4GHz Wi-Fi 연결 — 5GHz 공유기 대역 권장',
+        });
+      }
+      if (d.temperature >= 45) {
+        issues.push({
+          serial: d.serial,
+          alias: d.alias,
+          severity: 'warn',
+          reason: `고온 (${d.temperature.toFixed(1)}°C)`,
+        });
+      }
+      if (d.battery >= 0 && d.battery < 20 && !d.isCharging) {
+        issues.push({
+          serial: d.serial,
+          alias: d.alias,
+          severity: 'warn',
+          reason: `배터리 부족 (${d.battery}%)`,
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      serverVersion: SERVER_VERSION,
+      serverCommit: SERVER_COMMIT || undefined,
+      latestAgentVersion: LATEST_AGENT_VERSION,
+      uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
+      ports: { ws: WS_PORT, http: HTTP_PORT, web: WEB_PORT, discovery: DISCOVERY_PORT },
+      lanIps: listLanIps(),
+      tools: adbStatus.tools,
+      summary: {
+        total: devices.length,
+        online,
+        offline,
+        sleeping,
+        outdatedAgent,
+        wirelessAdbConnected,
+        usbConnected: adbStatus.usbDevices.length,
+      },
+      issues,
+      recentLogs: [...recentLogs].reverse(),
+    });
+  }),
+);
+
+app.post(
+  '/api/diagnostics/heal-all',
+  asyncRoute(async (_req, res) => {
+    const onlineDevices = registry.list().filter((d) => d.status === 'ONLINE' && d.ip && d.ip !== '0.0.0.0');
+    let policySynced = 0;
+    let guardDeployed = 0;
+    let failed = 0;
+
+    for (let i = 0; i < onlineDevices.length; i += 4) {
+      const batch = onlineDevices.slice(i, i + 4);
+      await Promise.all(
+        batch.map(async (d) => {
+          try {
+            await wirelessAdb.tryConnectIp(d.ip);
+            const r = await syncOfflinePolicyAndGuard(d);
+            if (r.policyOk) {
+              policySynced++;
+              lastPolicySyncBySerial.set(d.serial, Date.now());
+            }
+            if (r.guardDeployed) guardDeployed++;
+          } catch {
+            failed++;
+          }
+        }),
+      );
+    }
+
+    res.json({
+      ok: true,
+      total: onlineDevices.length,
+      policySynced,
+      guardDeployed,
+      failed,
+      message:
+        onlineDevices.length === 0
+          ? '점검할 온라인 기기가 없습니다.'
+          : `온라인 ${onlineDevices.length}대 점검 완료: 정책·팝업 정리 ${policySynced}대 · Wi-Fi 가드 신규 설치 ${guardDeployed}대${failed > 0 ? ` · 무선 ADB 미응답 ${failed}대` : ''}`,
+    });
+  }),
+);
 
 function parseWifiOptions(raw: unknown): WifiSyncOptions | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -1138,6 +1296,7 @@ app.post(
     const release = wirelessAdb.pauseUsb();
     try {
       const status = await wirelessAdb.restartServer();
+      adb.resetConnections();
       res.json({ ok: true, status });
     } finally {
       release();

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { CommandRequest, DeviceSnapshot } from '@protocol';
+import type { CommandRequest, DeviceSnapshot, MirrorStatusInfo } from '@protocol';
 import type { FrameStore } from '../hooks/frameStore';
 import FrameView from './FrameView';
 
@@ -7,6 +7,8 @@ interface Props {
   device: DeviceSnapshot;
   frameStore: FrameStore;
   busy: boolean;
+  mirrorStatus?: MirrorStatusInfo;
+  onRetryMirror?: (serial: string) => void;
   onSend: (req: Omit<CommandRequest, 'target'>, opts?: { background?: boolean }) => void;
   onClose: () => void;
 }
@@ -15,6 +17,8 @@ export default function MirrorModal({
   device: d,
   frameStore,
   busy,
+  mirrorStatus,
+  onRetryMirror,
   onSend,
   onClose,
 }: Props) {
@@ -99,6 +103,14 @@ export default function MirrorModal({
   };
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
     if (frame || d.status !== 'ONLINE') {
       setWaitedSec(0);
       return;
@@ -139,6 +151,15 @@ export default function MirrorModal({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {d.status === 'ONLINE' && onRetryMirror && (
+              <button
+                type="button"
+                onClick={() => onRetryMirror(d.serial)}
+                className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700"
+              >
+                ↻ 화면 재연결
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -157,12 +178,23 @@ export default function MirrorModal({
               {d.status !== 'ONLINE' ? (
                 <span>기기가 오프라인입니다</span>
               ) : (
-                <div className="flex flex-col items-center gap-1.5">
-                  <span className="animate-pulse text-slate-200">첫 화면 수신 대기 중… ({waitedSec}초)</span>
+                <div className="flex flex-col items-center gap-2">
+                  <span className="animate-pulse text-slate-200">
+                    {mirrorStatus?.detail || '첫 화면 수신 대기 중…'} ({waitedSec}초)
+                  </span>
                   {waitedSec >= 6 && (
                     <span className="text-xs text-amber-300">
                       응답이 지연되고 있습니다. 헤드셋 착용 여부 및 화면 상태를 확인해 주세요.
                     </span>
+                  )}
+                  {onRetryMirror && (
+                    <button
+                      type="button"
+                      onClick={() => onRetryMirror(d.serial)}
+                      className="rounded-md bg-slate-800 px-3 py-1 text-xs font-medium text-sky-300 ring-1 ring-slate-700 hover:bg-slate-700"
+                    >
+                      ↻ 화면 다시 요청
+                    </button>
                   )}
                 </div>
               )}
