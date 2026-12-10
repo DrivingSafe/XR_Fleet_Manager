@@ -20,6 +20,18 @@ interface Entry {
 const WS_OPEN = 1;
 const HEARTBEAT_BROADCAST_MS = 5_000;
 
+export interface ChargeMetrics {
+  chargeWatts?: number;
+  chargeMaxWatts?: number;
+  chargeSource?: 'AC' | 'USB' | 'WIRELESS';
+}
+
+interface BatterySample {
+  ts: number;
+  pct: number;
+  charging: boolean;
+}
+
 function hasMeaningfulChange(a: DeviceSnapshot, b: DeviceSnapshot): boolean {
   return (
     a.status !== b.status ||
@@ -28,6 +40,10 @@ function hasMeaningfulChange(a: DeviceSnapshot, b: DeviceSnapshot): boolean {
     a.alias !== b.alias ||
     a.battery !== b.battery ||
     a.isCharging !== b.isCharging ||
+    Math.round(a.chargeWatts ?? -1) !== Math.round(b.chargeWatts ?? -1) ||
+    Math.round(a.chargeMaxWatts ?? -1) !== Math.round(b.chargeMaxWatts ?? -1) ||
+    a.chargeSource !== b.chargeSource ||
+    Math.round((a.batteryRatePerHour ?? 999) / 3) !== Math.round((b.batteryRatePerHour ?? 999) / 3) ||
     Math.round(a.temperature * 2) !== Math.round(b.temperature * 2) ||
     Math.round(a.wifiRssi / 3) !== Math.round(b.wifiRssi / 3) ||
     a.screenOn !== b.screenOn ||
@@ -55,6 +71,7 @@ function hasMeaningfulChange(a: DeviceSnapshot, b: DeviceSnapshot): boolean {
 export class DeviceRegistry extends EventEmitter {
   private readonly entries = new Map<string, Entry>();
   private readonly detachTimers = new Map<string, NodeJS.Timeout>();
+  private readonly batteryHistory = new Map<string, BatterySample[]>();
   private sweeper: NodeJS.Timeout | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
 
@@ -98,12 +115,42 @@ export class DeviceRegistry extends EventEmitter {
     this.on('update', listener);
   }
 
+  private recordBatterySample(serial: string, pct: number, charging: boolean, now: number): number | undefined {
+    if (pct < 0 || pct > 100) return undefined;
+    let hist = this.batteryHistory.get(serial);
+    if (!hist || (hist.length > 0 && hist[hist.length - 1].charging !== charging)) {
+      hist = [];
+      this.batteryHistory.set(serial, hist);
+    }
+    const cutoff = now - 15 * 60_000;
+    while (hist.length > 0 && hist[0].ts < cutoff) hist.shift();
+
+    const last = hist[hist.length - 1];
+    if (!last || last.pct !== pct || now - last.ts >= 30_000) {
+      hist.push({ ts: now, pct, charging });
+      if (hist.length > 40) hist.shift();
+    }
+
+    if (hist.length < 2) return undefined;
+    const oldest = hist[0];
+    const spanMs = now - oldest.ts;
+    if (spanMs < 60_000) return undefined;
+    if (pct === oldest.pct && spanMs < 180_000) return undefined;
+    const rate = ((pct - oldest.pct) / (spanMs / 3_600_000));
+    const rounded = Math.round(rate * 10) / 10;
+    return Math.max(-200, Math.min(200, rounded));
+  }
+
   /** TELEMETRY 반영. 같은 serial 이 새 소켓으로 접속하면 이전 소켓은 닫는다. */
-  upsertTelemetry(msg: TelemetryMessage, socket: WebSocket): DeviceSnapshot {
+  upsertTelemetry(msg: TelemetryMessage, socket: WebSocket, now: number = Date.now()): DeviceSnapshot {
     const { device: d, appState: a } = msg;
     this.clearDetachTimer(d.serial);
     const prev = this.entries.get(d.serial);
-    const now = Date.now();
+    const computedRate = this.recordBatterySample(d.serial, d.battery, d.isCharging, now);
+    const chargeWatts = d.isCharging ? (d.chargeWatts ?? prev?.snapshot.chargeWatts) : undefined;
+    const chargeMaxWatts = d.isCharging ? (d.chargeMaxWatts ?? prev?.snapshot.chargeMaxWatts) : undefined;
+    const chargeSource = d.isCharging ? (d.chargeSource ?? prev?.snapshot.chargeSource) : undefined;
+    const batteryRatePerHour = d.batteryRatePerHour ?? computedRate;
 
     const snapshot: DeviceSnapshot = {
       serial: d.serial,
@@ -111,6 +158,10 @@ export class DeviceRegistry extends EventEmitter {
       alias: d.alias,
       battery: d.battery,
       isCharging: d.isCharging,
+      ...(chargeWatts !== undefined ? { chargeWatts } : {}),
+      ...(chargeMaxWatts !== undefined ? { chargeMaxWatts } : {}),
+      ...(chargeSource !== undefined ? { chargeSource } : {}),
+      ...(batteryRatePerHour !== undefined ? { batteryRatePerHour } : {}),
       temperature: d.temperature,
       wifiRssi: d.wifiRssi,
       ...(d.screenOn !== undefined ? { screenOn: d.screenOn } : {}),
@@ -201,6 +252,25 @@ export class DeviceRegistry extends EventEmitter {
     }
   }
 
+  /** 무선 ADB에서 읽은 충전 전력/소스를 온라인 기기 스냅샷에 병합 */
+  updateChargeMetrics(serial: string, metrics: ChargeMetrics): void {
+    const entry = this.entries.get(serial);
+    if (!entry || entry.snapshot.status !== 'ONLINE' || !entry.snapshot.isCharging) return;
+    const next: DeviceSnapshot = {
+      ...entry.snapshot,
+      ...(metrics.chargeWatts !== undefined ? { chargeWatts: metrics.chargeWatts } : {}),
+      ...(metrics.chargeMaxWatts !== undefined ? { chargeMaxWatts: metrics.chargeMaxWatts } : {}),
+      ...(metrics.chargeSource !== undefined ? { chargeSource: metrics.chargeSource } : {}),
+    };
+    if (!hasMeaningfulChange(entry.snapshot, next)) {
+      entry.snapshot = next;
+      return;
+    }
+    entry.snapshot = next;
+    entry.lastBroadcastAt = Date.now();
+    this.emit('update', entry.snapshot, true);
+  }
+
   /** 전원 종료/재부팅 등 명령 직후 해당 기기를 즉시 OFFLINE 처리 */
   markOffline(serial: string): void {
     this.clearDetachTimer(serial);
@@ -252,6 +322,7 @@ export class DeviceRegistry extends EventEmitter {
 
   remove(serial: string): boolean {
     this.clearDetachTimer(serial);
+    this.batteryHistory.delete(serial);
     const entry = this.entries.get(serial);
     if (!entry) return false;
     try {

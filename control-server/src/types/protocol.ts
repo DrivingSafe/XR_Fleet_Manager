@@ -46,6 +46,14 @@ export interface DeviceInfo {
   /** 배터리 잔량 0~100 (%) */
   battery: number;
   isCharging: boolean;
+  /** 실시간 충전 전력 (W) */
+  chargeWatts?: number;
+  /** 충전기 협상 최대 전력 (W) */
+  chargeMaxWatts?: number;
+  /** 충전 전원 종류 */
+  chargeSource?: 'AC' | 'USB' | 'WIRELESS';
+  /** 배터리 변화 속도 (%/시간, 양수=충전, 음수=방전) */
+  batteryRatePerHour?: number;
   /** 배터리 온도 (°C, 소수점 1자리) */
   temperature: number;
   /** Wi-Fi 신호 세기 (dBm). 측정 불가 시 INVALID_RSSI(-127) */
@@ -254,6 +262,16 @@ export const EXECUTION_MATRIX: Record<CommandAction, ExecutionPath> = {
   SHUTDOWN_DEVICE: 'ADB_PREFERRED',
 };
 
+export const QUEST_WAKE_SHELL =
+  'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1 || true; ' +
+  'am broadcast -a com.oculus.vrpowermanager.automation_disable >/dev/null 2>&1 || true; ' +
+  'settings put global stay_on_while_plugged_in 7; ' +
+  'settings put system screen_off_timeout 86400000; ' +
+  'settings put secure sleep_timeout 86400000; ' +
+  'input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true; ' +
+  'sleep 0.3; ' +
+  'if dumpsys power 2>/dev/null | grep -Eq "mWakefulness=(Asleep|Dozing)"; then input keyevent KEYCODE_POWER >/dev/null 2>&1 || true; fi';
+
 /** ADB 폴백 시 실행할 shell 명령 (Phase 2 AdbBackupExecutor 에서 사용) */
 export function adbFallbackShell(action: CommandAction, params: CommandParams): string | null {
   const pkg = params.packageName;
@@ -285,13 +303,13 @@ export function adbFallbackShell(action: CommandAction, params: CommandParams): 
       return `cmd display set-brightness ${frac} 2>/dev/null; settings put system screen_brightness_mode 0 && settings put system screen_brightness ${raw} && settings put system screen_brightness_float ${frac}`;
     }
     case 'WAKE_UP':
-      return 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; input keyevent KEYCODE_WAKEUP; settings put system screen_off_timeout 1800000 >/dev/null 2>&1; am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1';
+      return QUEST_WAKE_SHELL;
     case 'SLEEP':
       return 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; input keyevent KEYCODE_SLEEP';
     case 'SET_KEEP_AWAKE':
       return params.enabled === false
-        ? 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000'
-        : 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000; input keyevent KEYCODE_WAKEUP';
+        ? 'am broadcast -a com.oculus.vrpowermanager.automation_enable >/dev/null 2>&1 || true; am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1 || true; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000; settings put secure sleep_timeout 180000'
+        : QUEST_WAKE_SHELL;
     case 'SET_GUARDIAN':
       return params.enabled === false
         ? 'setprop debug.oculus.guardian_pause 1 && echo "guardian=off (pause=$(getprop debug.oculus.guardian_pause))"'
@@ -476,6 +494,14 @@ export interface DeviceSnapshot {
   alias: string;
   battery: number;
   isCharging: boolean;
+  /** 실시간 충전 전력 (W) */
+  chargeWatts?: number;
+  /** 충전기 협상 최대 전력 (W) */
+  chargeMaxWatts?: number;
+  /** 충전 전원 종류 */
+  chargeSource?: 'AC' | 'USB' | 'WIRELESS';
+  /** 배터리 변화 속도 (%/시간, 양수=충전, 음수=방전) */
+  batteryRatePerHour?: number;
   temperature: number;
   wifiRssi: number;
   screenOn?: boolean;

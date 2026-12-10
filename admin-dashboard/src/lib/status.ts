@@ -122,6 +122,92 @@ export function batteryTone(battery: number, isCharging: boolean): Tone {
   return 'ok';
 }
 
+export interface ChargeSpeedView {
+  tier: 'fast' | 'normal' | 'slow' | 'drain' | 'measuring';
+  badge: string;
+  compact: string;
+  detail: string;
+  tone: Tone;
+}
+
+function formatWatts(w: number): string {
+  return w >= 10 ? `${Math.round(w)}W` : `${w.toFixed(1)}W`;
+}
+
+export function chargeSpeedView(d: DeviceSnapshot): ChargeSpeedView | null {
+  if (!d.isCharging) return null;
+  const watts = d.chargeWatts;
+  const maxW = d.chargeMaxWatts;
+  const rate = d.batteryRatePerHour;
+  const src = d.chargeSource;
+
+  let tier: ChargeSpeedView['tier'] = 'measuring';
+  if (rate !== undefined && rate < -1) {
+    tier = 'drain';
+  } else if ((watts !== undefined && watts >= 15) || (maxW !== undefined && watts === undefined && maxW >= 18) || (rate !== undefined && rate >= 50)) {
+    tier = 'fast';
+  } else if ((watts !== undefined && watts >= 8) || (maxW !== undefined && watts === undefined && maxW >= 10) || (rate !== undefined && rate >= 25)) {
+    tier = 'normal';
+  } else if (watts !== undefined || maxW !== undefined || rate !== undefined) {
+    tier = 'slow';
+  }
+
+  const labelMap: Record<ChargeSpeedView['tier'], string> = {
+    fast: '고속',
+    normal: '보통',
+    slow: '저속',
+    drain: '방전 중',
+    measuring: '측정 중',
+  };
+  const toneMap: Record<ChargeSpeedView['tier'], Tone> = {
+    fast: 'ok',
+    normal: 'info',
+    slow: 'warn',
+    drain: 'error',
+    measuring: 'idle',
+  };
+
+  const wMain = watts ?? maxW;
+  const wPrefix = watts === undefined && maxW !== undefined ? '최대 ' : '';
+  const badge =
+    wMain !== undefined
+      ? `${labelMap[tier]} ${wPrefix}${formatWatts(wMain)}`
+      : rate !== undefined
+        ? `${labelMap[tier]} ${rate >= 0 ? '+' : ''}${Math.round(rate)}%/h`
+        : labelMap[tier];
+
+  const compact =
+    wMain !== undefined
+      ? `${wPrefix}${formatWatts(wMain)}`
+      : rate !== undefined
+        ? `${rate >= 0 ? '+' : ''}${Math.round(rate)}%/h`
+        : '';
+
+  const parts: string[] = [tier === 'measuring' ? '충전 중 (속도 측정 중)' : `${labelMap[tier]} 충전`];
+  if (watts !== undefined) {
+    parts.push(`${formatWatts(watts)}${maxW ? ` (최대 ${formatWatts(maxW)}${src ? `, ${src}` : ''})` : src ? ` (${src})` : ''}`);
+  } else if (maxW !== undefined) {
+    parts.push(`최대 ${formatWatts(maxW)}${src ? ` (${src})` : ''}`);
+  } else if (src) {
+    parts.push(src);
+  }
+  if (rate !== undefined) {
+    parts.push(`${rate >= 0 ? '+' : ''}${rate.toFixed(0)}%/h`);
+    if (rate >= 5 && d.battery >= 0 && d.battery < 99) {
+      const mins = Math.max(1, Math.round(((100 - d.battery) / rate) * 60));
+      parts.push(mins >= 60 ? `완충 약 ${Math.floor(mins / 60)}시간 ${mins % 60}분` : `완충 약 ${mins}분`);
+    }
+  }
+
+  return {
+    tier,
+    badge,
+    compact,
+    detail: parts.join(' · '),
+    tone: toneMap[tier],
+  };
+}
+
 export function warnReasons(d: DeviceSnapshot): string[] {
   if (d.status !== 'ONLINE') return [];
   const list: string[] = [];

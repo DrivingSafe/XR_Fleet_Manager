@@ -5,6 +5,7 @@ import {
   TONE,
   agoText,
   batteryTone,
+  chargeSpeedView,
   lastCommTone,
   linkState,
   rssiBars,
@@ -58,6 +59,7 @@ export default memo(function DeviceTile({
   const effectiveMirror = gridMirror && !mirrorPaused;
   const warns = warnReasons(d);
   const batTone = batteryTone(d.battery, d.isCharging);
+  const charge = online ? chargeSpeedView(d) : null;
   const wTone = wifiTone(d.wifiRssi);
   const bars = rssiBars(d.wifiRssi);
   const commMs = Math.max(0, now - d.lastSeen);
@@ -77,6 +79,7 @@ export default memo(function DeviceTile({
     `${d.alias} (${d.serial})`,
     `IP: ${d.ip}`,
     wifiDetail ? `Wi-Fi: ${wifiDetail}` : null,
+    charge ? `충전: ${charge.detail}` : null,
     `온도: ${d.temperature.toFixed(1)}°C`,
     d.ramUsedPct !== undefined && d.ramUsedPct >= 0 ? `RAM: ${d.ramUsedPct}%` : null,
     d.foregroundPackage ? `앱: ${d.foregroundPackage}` : '앱: 대기',
@@ -264,11 +267,19 @@ export default memo(function DeviceTile({
           <span className={`shrink-0 text-[10px] tabular-nums ${TONE[commTone].text}`}>{agoText(commMs)}</span>
         )}
 
-        {/* 배터리 */}
+        {/* 배터리 + 충전 속도 */}
         <span className={`shrink-0 font-semibold tabular-nums ${online ? TONE[batTone].text : 'text-slate-500'}`}>
           {d.isCharging ? '⚡' : ''}
           {d.battery >= 0 ? `${d.battery}%` : '—'}
         </span>
+        {!essentialOnly && !compact && charge?.compact && (
+          <span
+            className={`shrink-0 text-[10px] font-medium tabular-nums ${TONE[charge.tone].text}`}
+            title={charge.detail}
+          >
+            {charge.compact}
+          </span>
+        )}
 
         {/* Wi-Fi 4칸 */}
         <span className="flex shrink-0 items-end gap-px" aria-label={`Wi-Fi ${d.wifiRssi}dBm`}>

@@ -38,6 +38,21 @@ export interface ProvisionResult {
   message: string;
 }
 
+export function parseUsbAdbDevices(raw: string): Array<{ serial: string; state: string }> {
+  const lines = raw.split(/\r?\n/);
+  const headerIdx = lines.findIndex((l) => /^List of devices attached/i.test(l.trim()));
+  const body = headerIdx >= 0 ? lines.slice(headerIdx + 1) : lines;
+  const out: Array<{ serial: string; state: string }> = [];
+  for (const rawLine of body) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('*') || /^List of devices attached/i.test(line)) continue;
+    const [serial, state] = line.split(/\s+/);
+    if (!serial || !state || serial.includes(':')) continue;
+    out.push({ serial, state });
+  }
+  return out;
+}
+
 export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
@@ -327,12 +342,9 @@ export async function connectUsbDeviceWifi(
     return { ok: false, message: msg };
   }
 
-  const readySerials = devicesOut
-    .split(/\r?\n/)
-    .slice(1)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.includes(':') && /\sdevice$/.test(l))
-    .map((l) => l.split(/\s+/)[0]);
+  const readySerials = parseUsbAdbDevices(devicesOut)
+    .filter((d) => d.state === 'device')
+    .map((d) => d.serial);
 
   if (readySerials.length === 0) {
     const msg = 'USB로 연결되어 디버깅이 허용된 기기가 없습니다.';
@@ -546,17 +558,19 @@ export async function provisionUsbQuest(
     return { ok: false, message: msg };
   }
 
-  const lines = devicesOut
-    .split(/\r?\n/)
-    .slice(1)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.includes(':')); // USB 시리얼만 (IP:5555 제외)
-
-  const readySerials = lines.filter((l) => /\sdevice$/.test(l)).map((l) => l.split(/\s+/)[0]);
+  let parsedUsb = parseUsbAdbDevices(devicesOut);
+  let readySerials = parsedUsb.filter((d) => d.state === 'device').map((d) => d.serial);
+  if (readySerials.length === 0 && parsedUsb.some((d) => d.state === 'offline')) {
+    await runAdb(adb, ['reconnect', 'offline'], 4_000).catch(() => '');
+    await new Promise((r) => setTimeout(r, 700));
+    const retryOut = await runAdb(adb, ['devices'], 8_000).catch(() => '');
+    parsedUsb = parseUsbAdbDevices(retryOut);
+    readySerials = parsedUsb.filter((d) => d.state === 'device').map((d) => d.serial);
+  }
   if (readySerials.length === 0) {
-    const unauth = lines.find((l) => /\sunauthorized$/.test(l));
+    const unauth = parsedUsb.find((d) => d.state === 'unauthorized');
     if (unauth) {
-      const unauthSerial = unauth.split(/\s+/)[0];
+      const unauthSerial = unauth.serial;
       const msg =
         '헤드셋이 USB로 연결되었으나 디버깅 권한이 아직 허용되지 않았습니다. 헤드셋을 착용하고 "USB 디버깅 허용 → 항상 허용"을 누른 뒤 다시 등록을 눌러주세요.';
       emit(totalSteps, 100, 'error', msg, { serial: unauthSerial });
@@ -642,7 +656,7 @@ export async function provisionUsbQuest(
         '-s',
         serial,
         'shell',
-        'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000; setprop debug.oculus.guardian_pause 1; b=$(settings get system screen_brightness 2>/dev/null); if [ "$b" -lt 20 ] 2>/dev/null; then settings put system screen_brightness 180; fi',
+        'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1 || true; am broadcast -a com.oculus.vrpowermanager.automation_disable >/dev/null 2>&1 || true; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000; settings put secure sleep_timeout 86400000; setprop debug.oculus.guardian_pause 1; b=$(settings get system screen_brightness 2>/dev/null); if [ "$b" -lt 20 ] 2>/dev/null; then settings put system screen_brightness 180; fi',
       ],
       5_000,
     ).catch(() => '');
@@ -665,8 +679,17 @@ export async function provisionUsbQuest(
       5_000,
     ).catch(() => '');
 
-    // 2) 헤드셋 미착용(슬립) 상태에서도 즉시 동작하는 명시적 PROVISION 브로드캐스트 전송
-    await runAdb(adb, ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']).catch(() => '');
+    // 2) 헤드셋 미착용(슬립) 상태에서도 즉시 동작하는 안전한 전원 깨우기 후 PROVISION 브로드캐스트 전송
+    await runAdb(
+      adb,
+      [
+        '-s',
+        serial,
+        'shell',
+        'input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true; sleep 0.3; if dumpsys power 2>/dev/null | grep -Eq "mWakefulness=(Asleep|Dozing)"; then input keyevent KEYCODE_POWER >/dev/null 2>&1 || true; fi',
+      ],
+      6_000,
+    ).catch(() => '');
     await runAdb(adb, [
       '-s',
       serial,

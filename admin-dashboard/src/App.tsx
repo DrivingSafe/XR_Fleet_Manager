@@ -640,6 +640,14 @@ export default function App() {
     setProvisionSerial(preferred.serial);
   }, [actionableUsbDevices, readyUsbDevices, provisionSerial]);
 
+  useEffect(() => {
+    if (!connected || !showAddGuide || provisioning) return;
+    const t = window.setInterval(() => {
+      void refreshAdb(true);
+    }, 3_000);
+    return () => window.clearInterval(t);
+  }, [connected, showAddGuide, provisioning, refreshAdb]);
+
   const loadHostWifi = useCallback(async () => {
     setLoadingHostWifi(true);
     try {
@@ -1234,7 +1242,7 @@ export default function App() {
               />
             </header>
 
-            {!topCollapsed && usbDevices.length > 0 && (
+            {usbDevices.length > 0 && (
               <section
                 className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs ring-1 ${
                   unauthUsbDevices.length > 0 && readyUsbDevices.length === 0

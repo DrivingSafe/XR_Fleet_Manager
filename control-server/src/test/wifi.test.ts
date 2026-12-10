@@ -5,6 +5,7 @@ import {
   isConnectedToTargetSsid,
   OFFLINE_WIFI_SHELL,
   parseConnectedWifiSsid,
+  parseUsbAdbDevices,
   parseWifiSavedNetworks,
   shQuote,
   STOP_WIFI_GUARD_SHELL,
@@ -95,4 +96,22 @@ test('buildWifiGuardInstallCmd: 영문/한글 SSID 와 특수문자 비밀번호
   const decoded2 = Buffer.from(m2[1], 'base64').toString('utf8');
   assert.match(decoded2, /\*"Wifi is connected"\*/);
   assert.match(decoded2, /cmd wifi connect-network '실습실_5G' open/);
+});
+
+test('parseUsbAdbDevices: 데몬 시작 메시지 및 무선 IP 항목 제외 후 USB 시리얼/상태 정확 파싱', () => {
+  const raw = [
+    '* daemon not running; starting now at tcp:5037',
+    '* daemon started successfully',
+    'List of devices attached',
+    '2G0YC1ZF740123\tdevice',
+    '2G0YC1ZF740456\tunauthorized',
+    '2G0YC1ZF740789\toffline',
+    '192.168.0.105:5555\tdevice',
+    '',
+  ].join('\n');
+  assert.deepEqual(parseUsbAdbDevices(raw), [
+    { serial: '2G0YC1ZF740123', state: 'device' },
+    { serial: '2G0YC1ZF740456', state: 'unauthorized' },
+    { serial: '2G0YC1ZF740789', state: 'offline' },
+  ]);
 });

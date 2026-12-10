@@ -4,7 +4,7 @@ import type { WebSocket } from 'ws';
 import type { AdbExecutor } from '../adb/AdbBackupExecutor';
 import { CommandRouter, summarizeAdbOutput } from '../core/CommandRouter';
 import { DeviceRegistry } from '../core/DeviceRegistry';
-import type { CommandAckMessage, CommandMessage, TelemetryMessage } from '../types/protocol';
+import { adbFallbackShell, type CommandAckMessage, type CommandMessage, type TelemetryMessage } from '../types/protocol';
 
 type AckBehavior = 'SUCCESS' | 'FAILED' | 'UNSUPPORTED' | 'SILENT';
 
@@ -302,4 +302,11 @@ test('DeviceRegistry.detachSocket: 짧은 재접속 유예(detachGraceMs) 내 �
   assert.equal(registry.get('S_GRACE')?.status, 'OFFLINE');
   assert.equal(registry.get('S_GRACE')?.agentConnected, false);
   assert.equal(registry.get('S_GRACE')?.screenOn, false);
+});
+
+test('adbFallbackShell(WAKE_UP): Quest 3S 자동절전 차단 및 안전한 물리 전원키 에뮬레이션 포함', () => {
+  const wakeShell = adbFallbackShell('WAKE_UP', {}) ?? '';
+  assert.match(wakeShell, /automation_disable/);
+  assert.match(wakeShell, /KEYCODE_WAKEUP/);
+  assert.match(wakeShell, /mWakefulness=\(Asleep\|Dozing\).*KEYCODE_POWER/);
 });

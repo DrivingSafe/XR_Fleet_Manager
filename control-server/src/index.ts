@@ -12,6 +12,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { AdbBackupExecutor } from './adb/AdbBackupExecutor';
 import { AdbMirrorManager } from './adb/AdbMirrorManager';
 import { installApkBatch, resolveBundledAgentApk } from './adb/ApkInstaller';
+import { BATTERY_POWER_SHELL, parseAdbBatteryPower } from './adb/BatteryPower';
 import { detectHostWifi, type WifiSecurity } from './adb/HostWifi';
 import { applyWifiBatch, NetworkPresetsStore } from './adb/NetworkPresets';
 import {
@@ -29,6 +30,7 @@ import { DeviceProfileRegistry } from './devices/profiles';
 import {
   isCommandRequest,
   parseAgentMessage,
+  QUEST_WAKE_SHELL,
   type CommandParams,
   type DashboardMessage,
   type DeviceSnapshot,
@@ -76,7 +78,7 @@ const adb = new AdbBackupExecutor({
 });
 const router = new CommandRouter(registry, adb, { log }, profiles);
 const wirelessAdb = new WirelessAdbManager(log);
-wirelessAdb.startAutoWireless();
+wirelessAdb.startAutoWireless(8_000, (serial) => Boolean(registry.get(serial)?.agentConnected));
 const BINARY_FRAME_MAGIC = 0x01;
 const BINARY_FLAG_SINGLE_EYE = 0x02;
 const BINARY_HEADER_FIXED_BYTES = 15; // magic(1) + flags(1) + serialLen(1) + width(2) + height(2) + timestamp(8)
@@ -118,6 +120,8 @@ const lastFrameAtBySerial = new Map<string, number>();
 const mirrorRetryState = new Map<string, { attempts: number; lastRetryAt: number }>();
 const mirrorStatusBySerial = new Map<string, MirrorStatusInfo>();
 const lastPolicySyncBySerial = new Map<string, number>();
+const lastBatteryPollBySerial = new Map<string, number>();
+const lastChargingBySerial = new Map<string, boolean>();
 
 function setMirrorStatus(info: Omit<MirrorStatusInfo, 'updatedAt'>): void {
   const prev = mirrorStatusBySerial.get(info.serial);
@@ -241,12 +245,30 @@ async function startMirrorForSingleDevice(device: DeviceSnapshot, params: Comman
 }
 
 let autoDisableGuardian = process.env.AUTO_DISABLE_GUARDIAN !== '0';
+let autoKeepAwake = false;
+const QUEST_KEEP_AWAKE_ON_SHELL =
+  'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1 || true; am broadcast -a com.oculus.vrpowermanager.automation_disable >/dev/null 2>&1 || true; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000; settings put secure sleep_timeout 86400000';
+const QUEST_KEEP_AWAKE_OFF_SHELL =
+  'am broadcast -a com.oculus.vrpowermanager.automation_enable >/dev/null 2>&1 || true; am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1 || true; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000; settings put secure sleep_timeout 180000';
 const lastOnlineBySerial = new Map<string, boolean>();
 
 registry.onUpdate((device, shouldBroadcast) => {
   const wasOnline = lastOnlineBySerial.get(device.serial) === true;
   const isOnline = device.status === 'ONLINE';
   lastOnlineBySerial.set(device.serial, isOnline);
+
+  const wasCharging = lastChargingBySerial.get(device.serial) === true;
+  lastChargingBySerial.set(device.serial, device.isCharging);
+  if (isOnline && device.isCharging && !wasCharging && device.ip && device.ip !== '0.0.0.0') {
+    lastBatteryPollBySerial.set(device.serial, Date.now());
+    const target = { serial: device.serial, ip: device.ip };
+    setTimeout(() => {
+      void adb
+        .run(target, BATTERY_POWER_SHELL)
+        .then((out) => registry.updateChargeMetrics(target.serial, parseAdbBatteryPower(out)))
+        .catch(() => {});
+    }, 1_500).unref();
+  }
 
   // Quest 재부팅 시 debug.oculus.guardian_pause 가 0으로 초기화되므로, 오프라인→온라인 전환 시 자동 재적용
   if (!wasOnline && isOnline && autoDisableGuardian && device.deviceType === 'QUEST' && device.ip && device.ip !== '0.0.0.0') {
@@ -298,6 +320,13 @@ registry.onUpdate((device, shouldBroadcast) => {
           .catch(() => {});
       }, 2_200 + Math.floor(Math.random() * 2_000)).unref();
     }
+  }
+
+  if (!wasOnline && isOnline && autoKeepAwake && device.deviceType === 'QUEST' && device.ip && device.ip !== '0.0.0.0') {
+    const target = { serial: device.serial, ip: device.ip };
+    setTimeout(() => {
+      void adb.run(target, QUEST_KEEP_AWAKE_ON_SHELL).catch(() => {});
+    }, 2_800 + Math.floor(Math.random() * 1_500)).unref();
   }
 
   if (!isOnline) {
@@ -501,6 +530,28 @@ setInterval(() => {
     if (recovered >= 3) break;
   }
 }, 5_000).unref();
+
+// 충전 중 기기 실시간 전력(W) 경량 폴링: 대시보드 접속 중에만 25초 주기로 최대 4대씩 조회
+setInterval(() => {
+  if (dashboards.size === 0) return;
+  const now = Date.now();
+  let queued = 0;
+  for (const d of registry.list()) {
+    if (d.status !== 'ONLINE' || !d.isCharging || !d.ip || d.ip === '0.0.0.0') continue;
+    const prevPoll = lastBatteryPollBySerial.get(d.serial) ?? 0;
+    if (now - prevPoll < 25_000) continue;
+    lastBatteryPollBySerial.set(d.serial, now);
+    const target = { serial: d.serial, ip: d.ip };
+    setTimeout(() => {
+      void adb
+        .run(target, BATTERY_POWER_SHELL)
+        .then((out) => registry.updateChargeMetrics(target.serial, parseAdbBatteryPower(out)))
+        .catch(() => {});
+    }, queued * 200).unref();
+    queued++;
+    if (queued >= 4) break;
+  }
+}, 25_000).unref();
 
 // ═══════════════════════════════════════════ HTTP API :3000
 
@@ -1153,6 +1204,9 @@ app.post(
     if (body.action === 'SET_GUARDIAN' && body.target === 'ALL') {
       autoDisableGuardian = body.params?.enabled === false;
     }
+    if (body.action === 'SET_KEEP_AWAKE' && body.target === 'ALL') {
+      autoKeepAwake = body.params?.enabled !== false;
+    }
     const results = await router.dispatch(body);
     if (body.action === 'SHUTDOWN_DEVICE' || body.action === 'REBOOT_DEVICE') {
       for (const r of results) {
@@ -1161,12 +1215,12 @@ app.post(
         adbMirror.stop(r.serial);
       }
     }
-    // Quest 3 의 하드웨어 근접 센서도 무선 ADB 가 열려 있을 때 보조로 동기화 (실패해도 명령 결과에는 영향 없음)
+    // Quest 3 / 3S 의 하드웨어 근접 센서·자동 절전(automation_disable)도 무선 ADB 가 열려 있을 때 보조로 동기화
     if (body.action === 'WAKE_UP' || body.action === 'SET_KEEP_AWAKE') {
       const shell =
         body.action === 'SET_KEEP_AWAKE' && body.params?.enabled === false
-          ? 'am broadcast -a com.oculus.vrpowermanager.prox_open >/dev/null 2>&1; settings put global stay_on_while_plugged_in 0; settings put system screen_off_timeout 180000'
-          : 'am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; settings put system screen_off_timeout 86400000';
+          ? QUEST_KEEP_AWAKE_OFF_SHELL
+          : QUEST_WAKE_SHELL;
       for (const d of targets) {
         if (d.deviceType === 'QUEST' && d.ip && d.ip !== '0.0.0.0') {
           void adb.run({ serial: d.serial, ip: d.ip }, shell).catch(() => {});

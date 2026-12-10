@@ -87,6 +87,8 @@ export class WirelessAdbManager {
   private readonly pausedSerials = new Map<string, number>();
   private globalPauseCount = 0;
   private readonly ipConnectAttemptAt = new Map<string, number>();
+  private shouldAutoEnable: (serial: string) => boolean = () => true;
+  private lastReconnectOfflineAt = 0;
 
   constructor(private readonly log: (msg: string) => void = () => undefined) {}
 
@@ -139,7 +141,8 @@ export class WirelessAdbManager {
     return false;
   }
 
-  startAutoWireless(intervalMs = 8_000): void {
+  startAutoWireless(intervalMs = 8_000, shouldAutoEnable?: (serial: string) => boolean): void {
+    if (shouldAutoEnable) this.shouldAutoEnable = shouldAutoEnable;
     if (this.autoTimer) return;
     this.autoTimer = setInterval(() => void this.autoTick(), intervalMs);
     this.autoTimer.unref();
@@ -164,6 +167,8 @@ export class WirelessAdbManager {
         if (this.globalPauseCount > 0) break;
         if ((this.pausedSerials.get(d.serial) ?? 0) > 0) continue;
         if (d.state !== 'device' || this.autoDone.has(d.serial)) continue;
+        // 아직 대시보드에 미등록·미접속인 기기에 tcpip 5555를 먼저 걸어 USB adbd가 재시작되는 것을 방지
+        if (!this.shouldAutoEnable(d.serial)) continue;
         const retryAt = this.autoRetryAfter.get(d.serial) ?? 0;
         if (now < retryAt) continue;
         const res = await this.connectUsbWireless(d.serial);
@@ -215,8 +220,9 @@ export class WirelessAdbManager {
     const usbDevices: AdbUsbDevice[] = [];
     const wirelessDevices: AdbWirelessDevice[] = [];
 
-    try {
-      const out = await this.runAdb(['devices', '-l'], 8_000);
+    const fillFromOutput = (out: string) => {
+      usbDevices.length = 0;
+      wirelessDevices.length = 0;
       const lines = out.split(/\r?\n/);
       const headerIdx = lines.findIndex((l) => /^List of devices attached/i.test(l.trim()));
       const deviceLines = headerIdx >= 0 ? lines.slice(headerIdx + 1) : lines;
@@ -241,6 +247,20 @@ export class WirelessAdbManager {
         } else {
           usbDevices.push({ serial: id, state, model });
         }
+      }
+    };
+
+    try {
+      const out = await this.runAdb(['devices', '-l'], 8_000);
+      fillFromOutput(out);
+      const hasOfflineUsb = usbDevices.some((u) => u.state === 'offline');
+      const now = Date.now();
+      if (hasOfflineUsb && now - this.lastReconnectOfflineAt > 10_000) {
+        this.lastReconnectOfflineAt = now;
+        await this.runAdb(['reconnect', 'offline'], 4_000).catch(() => '');
+        await new Promise((r) => setTimeout(r, 500));
+        const retryOut = await this.runAdb(['devices', '-l'], 8_000).catch(() => '');
+        if (retryOut) fillFromOutput(retryOut);
       }
     } catch {
       /* adb 미설치 또는 미실행 시 빈 목록 */

@@ -9,6 +9,7 @@ import {
   adbView,
   agoText,
   batteryTone,
+  chargeSpeedView,
   linkState,
   rssiBars,
   scrcpyView,
@@ -62,6 +63,7 @@ export default memo(function DeviceCard({
   const link = linkState(d, now);
   const online = link.kind === 'online';
   const batTone = batteryTone(d.battery, d.isCharging);
+  const charge = online ? chargeSpeedView(d) : null;
   const tempTone = d.temperature >= TEMP_HOT ? 'text-rose-400' : d.temperature >= TEMP_WARN ? 'text-amber-300' : 'text-slate-200';
   const wTone = wifiTone(d.wifiRssi);
   const bars = rssiBars(d.wifiRssi);
@@ -134,9 +136,19 @@ export default memo(function DeviceCard({
 
       {/* 배터리 */}
       <div>
-        <div className="mb-1 flex items-baseline justify-between text-xs">
-          <span className="text-slate-400">배터리{d.isCharging ? ' ⚡ 충전 중' : ''}</span>
-          <span className={`font-semibold tabular-nums ${online ? TONE[batTone].text : 'text-slate-500'}`}>
+        <div className="mb-1 flex items-baseline justify-between gap-2 text-xs">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="text-slate-400">배터리{d.isCharging ? ' ⚡ 충전 중' : ''}</span>
+            {charge && (
+              <span
+                title={charge.detail}
+                className={`rounded px-1.5 py-px text-[10px] font-medium ring-1 ring-inset ${TONE[charge.tone].chip}`}
+              >
+                {charge.badge}
+              </span>
+            )}
+          </div>
+          <span className={`shrink-0 font-semibold tabular-nums ${online ? TONE[batTone].text : 'text-slate-500'}`}>
             {d.battery >= 0 ? `${d.battery}%` : '—'}
           </span>
         </div>
@@ -146,6 +158,11 @@ export default memo(function DeviceCard({
             style={{ width: `${Math.max(0, Math.min(100, d.battery))}%` }}
           />
         </div>
+        {charge && charge.tier !== 'measuring' && (
+          <div className="mt-1 truncate text-[10.5px] text-slate-400" title={charge.detail}>
+            {charge.detail}
+          </div>
+        )}
       </div>
 
       {/* 온도 / Wi-Fi */}
