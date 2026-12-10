@@ -74,17 +74,16 @@ function Find-Exe($name, $extraPaths) {
 }
 
 function Ensure-ScrcpyAndAdb {
-    # 1) 캐시된 도구 경로가 유효하면 디스크 스캔/네트워크 요청 없이 즉시 반환 (-Setup 시에만 재탐색/재다운로드)
+    $wasChecked = $false
+    $cAdb = $null
+    $cScrcpy = $null
+
     if (-not $Setup -and (Test-Path $ToolsCacheFile)) {
         try {
             $cached = Get-Content $ToolsCacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            $cAdb = if ($cached.adb -and (Test-Path $cached.adb)) { $cached.adb } else { $null }
-            $cScrcpy = if ($cached.scrcpy -and (Test-Path $cached.scrcpy)) { $cached.scrcpy } else { $null }
-            if ($cAdb -or $cached.checked) {
-                if ($cAdb) { Write-Host "  -> adb 캐시 확인됨: $cAdb" -ForegroundColor Green }
-                if ($cScrcpy) { Write-Host "  -> scrcpy 캐시 확인됨: $cScrcpy" -ForegroundColor Green }
-                return @{ adb = $cAdb; scrcpy = $cScrcpy }
-            }
+            $wasChecked = [bool]$cached.checked
+            if ($cached.adb -and (Test-Path $cached.adb)) { $cAdb = $cached.adb }
+            if ($cached.scrcpy -and (Test-Path $cached.scrcpy)) { $cScrcpy = $cached.scrcpy }
         } catch {
             # 손상된 캐시 무시 후 재탐색
         }
@@ -94,21 +93,45 @@ function Ensure-ScrcpyAndAdb {
     $ptDir = Join-Path $ToolsDir "platform-tools"
 
     $scrcpyPaths = @(
-        (Join-Path $scrcpyDir "scrcpy.exe")
+        (Join-Path $scrcpyDir "scrcpy.exe"),
+        "C:\scrcpy\scrcpy.exe"
     ) + (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Genymobile.scrcpy*\*\scrcpy.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
 
     $adbPaths = @(
         (Join-Path $ptDir "adb.exe"),
         (Join-Path $scrcpyDir "adb.exe"),
+        "C:\platform-tools\adb.exe",
+        "C:\scrcpy\adb.exe",
         "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
     ) + (Get-ChildItem "C:\Program Files\Unity\Hub\Editor\*\Editor\Data\PlaybackEngines\AndroidPlayer\SDK\platform-tools\adb.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
 
-    $scrcpyExe = Find-Exe "scrcpy" $scrcpyPaths
-    $adbExe = Find-Exe "adb" $adbPaths
+    $adbExe = if ($cAdb) { $cAdb } else { Find-Exe "adb" $adbPaths }
+    $scrcpyExe = if ($cScrcpy) { $cScrcpy } else { Find-Exe "scrcpy" $scrcpyPaths }
 
-    if (-not $scrcpyExe) {
+    if ($adbExe) {
+        Write-Host "  -> adb 준비 완료: $adbExe" -ForegroundColor Green
+    } elseif ($Setup -or (-not $wasChecked -and (Test-InternetHost "dl.google.com"))) {
+        Write-Host "  -> adb 미설치: Android platform-tools 다운로드 시도 중..." -ForegroundColor Yellow
+        New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
+        $ptZip = Join-Path $ToolsDir "platform-tools.zip"
+        try {
+            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip -UseBasicParsing -TimeoutSec 20
+            Expand-Archive -Path $ptZip -DestinationPath $ToolsDir -Force
+            Remove-Item $ptZip -Force -ErrorAction SilentlyContinue
+            $adbExe = Join-Path $ptDir "adb.exe"
+            Write-Host "  -> adb 자동 구성 완료: $adbExe" -ForegroundColor Green
+        } catch {
+            Write-Host "  -> adb 다운로드 실패 ($($_.Exception.Message))" -ForegroundColor DarkYellow
+        }
+    } else {
+        Write-Host "  -> adb 미설치 (USB·무선 ADB 제어 불가 — 인터넷 연결 후 -Setup 으로 설치 가능)" -ForegroundColor DarkYellow
+    }
+
+    if ($scrcpyExe) {
+        Write-Host "  -> scrcpy 준비 완료: $scrcpyExe" -ForegroundColor Green
+    } elseif ($Setup) {
         if (Test-InternetHost "api.github.com") {
-            Write-Host "  -> scrcpy 미설치: 최초 1회 자동 다운로드 시도 중 (타임아웃 8초)..." -ForegroundColor Yellow
+            Write-Host "  -> scrcpy 다운로드 시도 중 (타임아웃 8초)..." -ForegroundColor Yellow
             New-Item -ItemType Directory -Force -Path $scrcpyDir | Out-Null
             $zipPath = Join-Path $ToolsDir "scrcpy-win64.zip"
             try {
@@ -132,34 +155,13 @@ function Ensure-ScrcpyAndAdb {
                     Write-Host "  -> scrcpy 자동 구성 완료: $scrcpyExe" -ForegroundColor Green
                 }
             } catch {
-                Write-Host "  -> scrcpy 다운로드 건너뜀 (사내망 차단/오프라인 — 다음 실행부터 재시도 안 함)" -ForegroundColor DarkYellow
+                Write-Host "  -> scrcpy 다운로드 실패 (사내망 차단/오프라인 — 웹 관제는 정상 동작)" -ForegroundColor DarkYellow
             }
         } else {
-            Write-Host "  -> scrcpy 미설치 (오프라인 환경 — 다운로드 생략)" -ForegroundColor DarkGray
+            Write-Host "  -> scrcpy 다운로드 건너뜀 (오프라인 — 웹 관제는 정상 동작)" -ForegroundColor DarkGray
         }
     } else {
-        Write-Host "  -> scrcpy 확인됨: $scrcpyExe" -ForegroundColor Green
-    }
-
-    if (-not $adbExe) {
-        if (Test-InternetHost "dl.google.com") {
-            Write-Host "  -> adb 미설치: 최초 1회 Android platform-tools 다운로드 시도 중..." -ForegroundColor Yellow
-            New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
-            $ptZip = Join-Path $ToolsDir "platform-tools.zip"
-            try {
-                Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip -UseBasicParsing -TimeoutSec 20
-                Expand-Archive -Path $ptZip -DestinationPath $ToolsDir -Force
-                Remove-Item $ptZip -Force -ErrorAction SilentlyContinue
-                $adbExe = Join-Path $ptDir "adb.exe"
-                Write-Host "  -> adb 자동 구성 완료: $adbExe" -ForegroundColor Green
-            } catch {
-                Write-Host "  -> adb 자동 다운로드 실패: $($_.Exception.Message)" -ForegroundColor DarkYellow
-            }
-        } else {
-            Write-Host "  -> adb 미설치 (오프라인 환경 — 다운로드 생략)" -ForegroundColor DarkYellow
-        }
-    } else {
-        Write-Host "  -> adb 확인됨: $adbExe" -ForegroundColor Green
+        Write-Host "  -> scrcpy 미설치 (선택 도구 — 웹 관제·화면 모니터링은 정상 동작)" -ForegroundColor DarkGray
     }
 
     try {
@@ -179,13 +181,14 @@ Write-Host "==============================================" -ForegroundColor Cya
 Write-Host "  Quest MDM 원격 관제 시스템 시작" -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
-# 1) Git 단방향 pull (-Pull 옵션 지정 시에만 수행하여 폐쇄망/핫스팟 시작 지연 방지)
+# 1) Git 단방향 pull (-Pull 옵션 지정 시에만 수행)
+Write-Host "[1/4] 코드 확인 중..." -ForegroundColor Yellow
 if ($Pull -and (Test-Path (Join-Path $Root ".git"))) {
     $git = Get-Command git -ErrorAction SilentlyContinue
     if ($git) {
         $remote = (& git -C $Root remote 2>$null)
         if ($remote) {
-            Write-Host "[1/5] 최신 버전 확인 (git pull)..." -ForegroundColor Yellow
+            Write-Host "  -> 원격 저장소 최신 변경(git pull) 확인 중..." -ForegroundColor Yellow
             try {
                 & git -C $Root pull --ff-only
             } catch {
@@ -194,7 +197,18 @@ if ($Pull -and (Test-Path (Join-Path $Root ".git"))) {
         }
     }
 } else {
-    Write-Host "[1/5] 빠른 시작 모드 (원격 업데이트 시 -Pull 옵션 사용)" -ForegroundColor DarkGray
+    $rev = $null
+    if (Test-Path (Join-Path $Root ".git")) {
+        $git = Get-Command git -ErrorAction SilentlyContinue
+        if ($git) {
+            $rev = (& git -C $Root rev-parse --short HEAD 2>$null | Out-String).Trim()
+        }
+    }
+    if ($rev) {
+        Write-Host "  -> 로컬 코드 사용 ($rev · 업데이트: git pull 또는 -Pull)" -ForegroundColor DarkGray
+    } else {
+        Write-Host "  -> 로컬 코드 사용 (업데이트: git pull 또는 -Pull)" -ForegroundColor DarkGray
+    }
 }
 
 # 2) Node.js 확인 및 PATH 보정 (npm.cmd는 실행되지만 cmd.exe 하위에서 "node"를 못 찾는 환경 방어)
@@ -229,7 +243,7 @@ foreach ($dir in @("control-server", "admin-dashboard")) {
     $binCheck = if ($dir -eq "control-server") { "node_modules\.bin\tsc.cmd" } else { "node_modules\.bin\vite.cmd" }
     $needInstall = (-not (Test-Path (Join-Path $full "node_modules"))) -or (-not (Test-Path (Join-Path $full $binCheck)))
     if ($needInstall) {
-        Write-Host "[2/5] $dir 패키지 설치 중..." -ForegroundColor Yellow
+        Write-Host "  -> $dir 의존성 패키지(npm install) 설치 중..." -ForegroundColor Yellow
         Push-Location $full
         try {
             npm install
@@ -275,7 +289,7 @@ if ($WebXr -and (Test-Path $WebXrRoot)) {
 foreach ($wx in $WebXrApps) {
     $wxModules = Join-Path $wx.Dir "node_modules"
     if (-not (Test-Path $wxModules)) {
-        Write-Host "[2/5] WebXR 앱($($wx.Name)) 패키지 설치 중..." -ForegroundColor Yellow
+        Write-Host "  -> WebXR 앱($($wx.Name)) 패키지 설치 중..." -ForegroundColor Yellow
         Push-Location $wx.Dir
         try {
             npm install
@@ -292,17 +306,22 @@ foreach ($wx in $WebXrApps) {
     }
 }
 
-# 3) adb / scrcpy / ffmpeg 자동 확인 및 구성
-Write-Host "[3/5] 필수 도구 (adb, scrcpy, ffmpeg) 확인 중..." -ForegroundColor Yellow
+# 2) adb / scrcpy / ffmpeg 실행 도구 확인
+Write-Host "[2/4] 실행 도구 확인 중 (필수: adb·ffmpeg / 선택: scrcpy)..." -ForegroundColor Yellow
 $tools = Ensure-ScrcpyAndAdb
-$ffmpegOk = (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $Root "control-server\node_modules\ffmpeg-static\ffmpeg.exe"))
-if ($ffmpegOk) {
-    Write-Host "  -> ffmpeg 확인됨" -ForegroundColor Green
+$ffmpegExe = Find-Exe "ffmpeg" @(
+    (Join-Path $Root "prebuilt\ffmpeg.exe"),
+    (Join-Path $Root "control-server\node_modules\ffmpeg-static\ffmpeg.exe"),
+    "C:\ffmpeg\bin\ffmpeg.exe"
+)
+if ($ffmpegExe) {
+    Write-Host "  -> ffmpeg 준비 완료: $ffmpegExe" -ForegroundColor Green
 } else {
-    Write-Host "  -> ffmpeg 미확인 (npm install 시 자동 구성됨)" -ForegroundColor DarkYellow
+    Write-Host "  -> ffmpeg 미확인 (정지 화면 캡처 폴백으로 동작)" -ForegroundColor DarkYellow
 }
 
-# 4) 포트 8080 / 5173 및 WebXR 포트 점유 확인 (기존 node 서버 재시작 시 깔끔히 교체)
+# 3) 포트 점유 확인 및 빌드
+Write-Host "[3/4] 서버 빌드 및 포트 정리 중..." -ForegroundColor Yellow
 $portsToCheck = @(8080, 5173)
 foreach ($wx in $WebXrApps) {
     if ($wx.HttpsPort -gt 0 -and $portsToCheck -notcontains $wx.HttpsPort) { $portsToCheck += $wx.HttpsPort }
@@ -346,7 +365,6 @@ function Start-WebXrApps {
 }
 
 $wsPort = 8080
-Write-Host "[4/5] 서버 실행 (WS_PORT=$wsPort, HTTP=3000, Web=5173)..." -ForegroundColor Yellow
 
 $serverDir = Join-Path $Root "control-server"
 $dashDir = Join-Path $Root "admin-dashboard"
@@ -375,6 +393,8 @@ if (-not $Dev) {
         } finally {
             Pop-Location
         }
+    } else {
+        Write-Host "  -> control-server 기존 빌드 사용 (변경 없음)" -ForegroundColor DarkGray
     }
     $dashEntry = Join-Path $dashDir "dist\index.html"
     if (Test-NeedBuild (Join-Path $dashDir "src") $dashEntry) {
@@ -388,9 +408,12 @@ if (-not $Dev) {
         } finally {
             Pop-Location
         }
+    } else {
+        Write-Host "  -> admin-dashboard 기존 빌드 사용 (변경 없음)" -ForegroundColor DarkGray
     }
 }
 
+Write-Host "[4/4] 관제 서버 시작 (WS=$wsPort, API=3000, Web=5173)..." -ForegroundColor Yellow
 Start-WebXrApps
 
 if ($Dev) {
@@ -402,12 +425,12 @@ if ($Dev) {
         $dashErr = Join-Path $LogsDir "admin-dashboard.err.log"
         Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='0'; npm run dev"
         Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $dashOut -RedirectStandardError $dashErr -ArgumentList "-NoProfile", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
-        Write-Host "[5/5] 개발 모드 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
+        Write-Host "  -> 개발 모드 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
     } else {
         Start-Process powershell -ArgumentList "-NoProfile", "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='0'; npm run dev"
         Start-Process powershell -ArgumentList "-NoProfile", "-NoExit", "-Command", "cd '$dashDir'; `$env:VITE_WS_PORT='$wsPort'; npm run dev"
         $null = Wait-DashboardReady 30
-        Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
+        Write-Host "  -> 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
         Start-Process "http://localhost:5173/"
     }
 } else {
@@ -420,11 +443,11 @@ if ($Dev) {
         $serverOut = Join-Path $LogsDir "control-server.log"
         $serverErr = Join-Path $LogsDir "control-server.err.log"
         Start-Process powershell -WindowStyle Hidden -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; $serverRun"
-        Write-Host "[5/5] 통합 서버 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
+        Write-Host "  -> 통합 서버 백그라운드 실행 완료 (로그: $LogsDir)" -ForegroundColor Green
     } else {
         Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-Command", "cd '$serverDir'; ${adbEnv}${scrcpyEnv}`$env:WS_PORT='$wsPort'; `$env:WEB_PORT='5173'; $serverRun"
         $null = Wait-DashboardReady 30
-        Write-Host "[5/5] 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
+        Write-Host "  -> 브라우저 열기: http://localhost:5173/" -ForegroundColor Green
         Start-Process "http://localhost:5173/"
     }
 }
