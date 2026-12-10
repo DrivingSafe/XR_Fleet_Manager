@@ -150,13 +150,17 @@ export const OFFLINE_WIFI_SHELL =
   'settings put global wifi_scan_always_enabled 0; ' +
   'settings put global wifi_poor_connection_avoidance_enabled 0; ' +
   'settings put global network_recommendations_enabled 0; ' +
+  'settings put global network_switch_notification_rate_limit_millis 86400000; ' +
   'settings put global wifi_connected_mac_randomization_enabled 0; ' +
   'settings put global private_dns_mode off; ' +
   'settings put global adb_allowed_connection_time 0; ' +
+  'cmd device_config put connectivity captive_portal_mode 0 >/dev/null 2>&1 || true; ' +
+  'cmd device_config put connectivity network_avoid_bad_wifi 0 >/dev/null 2>&1 || true; ' +
   'cmd wifi set-scan-always-available disabled >/dev/null 2>&1 || true; ' +
   'cmd wifi force-low-latency-mode enabled >/dev/null 2>&1 || true; ' +
   'cmd wifi force-hi-perf-mode enabled >/dev/null 2>&1 || true; ' +
-  'dumpsys deviceidle disable deep >/dev/null 2>&1 || true';
+  'dumpsys deviceidle disable deep >/dev/null 2>&1 || true; ' +
+  'am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true';
 
 export const STOP_WIFI_GUARD_SHELL =
   'kill "$(cat /data/local/tmp/questmdm_wifi_guard.pid 2>/dev/null)" 2>/dev/null || true; rm -f /data/local/tmp/questmdm_wifi_guard.pid /data/local/tmp/questmdm_wifi_guard.sh';
@@ -200,6 +204,7 @@ function buildWifiGuardScript(opts: { ssid?: string; connectCmd?: string }): str
     '  case "$ST2" in',
     `    ${connectedPattern})`,
     '      FAILS=0',
+    '      am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true',
     '      continue',
     '      ;;',
     '  esac',
@@ -211,6 +216,8 @@ function buildWifiGuardScript(opts: { ssid?: string; connectCmd?: string }): str
     '    cmd wifi start-scan >/dev/null 2>&1 || true',
     '    sleep 1',
     ...(connectLines ? [`  ${connectLines}`] : []),
+    '    sleep 2',
+    '    am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true',
     '  fi',
     'done',
     '',

@@ -82,6 +82,12 @@ export default function ApkDeployModal({
   const outdatedDevices = latestAgentVersion
     ? devices.filter((d) => d.agentConnected && d.agentVersion !== latestAgentVersion)
     : [];
+  const offlineOutdatedDevices = latestAgentVersion
+    ? devices.filter((d) => !d.agentConnected && d.agentVersion !== latestAgentVersion)
+    : [];
+  const upToDateCount = latestAgentVersion
+    ? devices.filter((d) => d.agentVersion === latestAgentVersion).length
+    : 0;
 
   const targetSerials = scope === 'selected' && selected.size > 0 ? [...selected] : undefined;
 
@@ -390,35 +396,91 @@ export default function ApkDeployModal({
         </div>
 
         {/* 2) Quest Agent 일괄 업데이트 (무선 ADB + USB) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-950 p-4 ring-1 ring-slate-800">
-          <div>
-            <div className="text-xs font-semibold text-emerald-300">
-              2. Quest Agent 원격 일괄 업데이트 {latestAgentVersion ? `(최신 v${latestAgentVersion})` : ''}
+        <div className="flex flex-col gap-3 rounded-xl bg-slate-950 p-4 ring-1 ring-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-emerald-300">
+                2. Quest Agent 원격 일괄 업데이트 {latestAgentVersion ? `(최신 v${latestAgentVersion})` : ''}
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                USB 케이블 없이도 무선 ADB가 활성화된 모든 기기의 Agent APK와 권한을 한 번에 최신화합니다.
+              </p>
             </div>
-            <p className="mt-0.5 text-[11px] text-slate-400">
-              USB 케이블 없이도 무선 ADB가 활성화된 모든 기기의 Agent APK와 권한을 한 번에 최신화합니다.
-            </p>
-          </div>
-          <div className="flex items-center gap-1.5">
-            {outdatedDevices.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              {outdatedDevices.length > 0 && (
+                <button
+                  type="button"
+                  disabled={!connected || installing}
+                  onClick={() => void runAgentBatchUpdate(true)}
+                  className="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-40"
+                >
+                  🔄 구버전 {outdatedDevices.length}대만 업데이트
+                </button>
+              )}
               <button
                 type="button"
                 disabled={!connected || installing}
-                onClick={() => void runAgentBatchUpdate(true)}
-                className="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-40"
+                onClick={() => void runAgentBatchUpdate(false)}
+                className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
               >
-                🔄 구버전 {outdatedDevices.length}대만 업데이트
+                🔄 대상 전체 Agent 재설치
               </button>
-            )}
-            <button
-              type="button"
-              disabled={!connected || installing}
-              onClick={() => void runAgentBatchUpdate(false)}
-              className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
-            >
-              🔄 대상 전체 Agent 재설치
-            </button>
+            </div>
           </div>
+
+          {latestAgentVersion && devices.length > 0 && (
+            <div className="flex flex-col gap-2 border-t border-slate-800/80 pt-2.5 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded bg-emerald-400/10 px-2 py-0.5 text-emerald-300 ring-1 ring-emerald-400/25">
+                  최신 v{latestAgentVersion}: {upToDateCount}대
+                </span>
+                {outdatedDevices.length > 0 && (
+                  <span className="rounded bg-amber-400/15 px-2 py-0.5 text-amber-300 ring-1 ring-amber-400/35">
+                    업데이트 필요(온라인) {outdatedDevices.length}대
+                  </span>
+                )}
+                {offlineOutdatedDevices.length > 0 && (
+                  <span className="rounded bg-rose-400/10 px-2 py-0.5 text-rose-300 ring-1 ring-rose-400/30">
+                    구버전(오프라인·USB 필요) {offlineOutdatedDevices.length}대
+                  </span>
+                )}
+                {outdatedDevices.length === 0 && offlineOutdatedDevices.length === 0 && (
+                  <span className="text-slate-400">모든 등록 기기가 최신 버전입니다.</span>
+                )}
+              </div>
+
+              {(outdatedDevices.length > 0 || offlineOutdatedDevices.length > 0) && (
+                <div className="flex flex-wrap gap-1.5">
+                  {outdatedDevices.map((d) => (
+                    <span
+                      key={d.serial}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-amber-400/10 px-2 py-0.5 text-amber-200 ring-1 ring-amber-400/30"
+                      title={`${d.alias} (${d.serial}) — 온라인 무선 업데이트 가능`}
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                      <span className="font-medium">{d.alias}</span>
+                      <span className="font-mono text-[10px] opacity-80">
+                        {d.agentVersion ? `v${d.agentVersion}` : '구버전'}→v{latestAgentVersion}
+                      </span>
+                    </span>
+                  ))}
+                  {offlineOutdatedDevices.map((d) => (
+                    <span
+                      key={d.serial}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-2 py-0.5 text-slate-300 ring-1 ring-slate-700"
+                      title={`${d.alias} (${d.serial}) — 오프라인 상태이므로 전원 켜기 또는 USB 등록 필요`}
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-rose-400" />
+                      <span className="font-medium">{d.alias}</span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        {d.agentVersion ? `v${d.agentVersion}` : '구버전'} (오프라인)
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {installing && (

@@ -79,6 +79,8 @@ test('OFFLINE_WIFI_SHELL: 폐쇄망 Wi-Fi 절전 차단 및 Deep Doze 비활성�
   assert.match(OFFLINE_WIFI_SHELL, /network_recommendations_enabled 0/);
   assert.match(OFFLINE_WIFI_SHELL, /wifi_connected_mac_randomization_enabled 0/);
   assert.match(OFFLINE_WIFI_SHELL, /adb_allowed_connection_time 0/);
+  assert.match(OFFLINE_WIFI_SHELL, /device_config put connectivity captive_portal_mode 0/);
+  assert.match(OFFLINE_WIFI_SHELL, /CLOSE_SYSTEM_DIALOGS/);
   assert.match(OFFLINE_WIFI_SHELL, /dumpsys deviceidle disable deep/);
 });
 
