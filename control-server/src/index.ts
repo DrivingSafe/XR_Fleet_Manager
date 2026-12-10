@@ -17,8 +17,11 @@ import { detectHostWifi, type WifiSecurity } from './adb/HostWifi';
 import { applyWifiBatch, NetworkPresetsStore } from './adb/NetworkPresets';
 import {
   AGENT_PKG,
+  buildSavedWifiGuardInstallCmd,
+  buildWifiGuardInstallCmd,
   connectUsbDeviceWifi,
   OFFLINE_WIFI_SHELL,
+  parseConnectedWifiSsid,
   pickMatchingLanIp,
   provisionUsbQuest,
   type WifiSyncOptions,
@@ -305,18 +308,44 @@ registry.onUpdate((device, shouldBroadcast) => {
     }, 1_000 + Math.floor(Math.random() * 2_000)).unref();
   }
 
-  // 온라인 전환 시 폐쇄망 Wi-Fi 유지 및 Light-Sleep (Deep Doze 차단) 정책을 무선 ADB로 자동 동기화
+  // 온라인 전환 시 폐쇄망 Wi-Fi 유지 · Light-Sleep 정책 및 Wi-Fi 끊김 자동 복구 가드를 무선 ADB로 자동 동기화
   if (!wasOnline && isOnline && device.ip && device.ip !== '0.0.0.0') {
     const now = Date.now();
     const lastSync = lastPolicySyncBySerial.get(device.serial) ?? 0;
     if (now - lastSync > 10 * 60_000) {
       lastPolicySyncBySerial.set(device.serial, now);
       const target = { serial: device.serial, ip: device.ip };
-      const policyShell = `dumpsys deviceidle whitelist +${AGENT_PKG} >/dev/null 2>&1 || true; ${OFFLINE_WIFI_SHELL}`;
+      const policyShell =
+        `dumpsys deviceidle whitelist +${AGENT_PKG} >/dev/null 2>&1 || true; ` +
+        `${OFFLINE_WIFI_SHELL}; ` +
+        `if kill -0 "$(cat /data/local/tmp/questmdm_wifi_guard.pid 2>/dev/null)" 2>/dev/null; then echo __GUARD_ALIVE__; else echo __GUARD_DEAD__; fi; ` +
+        `cmd wifi status 2>/dev/null || true`;
       setTimeout(() => {
         void adb
           .run(target, policyShell)
-          .then(() => log(`[wifi-policy] synced offline Wi-Fi & Light-Sleep policy on ${device.alias} (${device.ip})`))
+          .then((out) => {
+            log(`[wifi-policy] synced offline Wi-Fi & Light-Sleep policy on ${device.alias} (${device.ip})`);
+            if (out.includes('__GUARD_DEAD__')) {
+              const currentSsid = parseConnectedWifiSsid(out);
+              const preset = currentSsid ? networkPresets.findWifiPresetBySsid(currentSsid) : undefined;
+              const guardCmd = preset
+                ? buildWifiGuardInstallCmd({
+                    ssid: preset.ssid,
+                    password: preset.password,
+                    security: preset.security,
+                    lockWifi: true,
+                  })
+                : buildSavedWifiGuardInstallCmd(currentSsid ?? undefined);
+              void adb
+                .run(target, guardCmd)
+                .then(() =>
+                  log(
+                    `[wifi-guard] auto-deployed on ${device.alias} (ssid=${currentSsid ?? 'saved'}, mode=${preset ? 'credentials' : 'saved-radio-reset'})`,
+                  ),
+                )
+                .catch(() => {});
+            }
+          })
           .catch(() => {});
       }, 2_200 + Math.floor(Math.random() * 2_000)).unref();
     }

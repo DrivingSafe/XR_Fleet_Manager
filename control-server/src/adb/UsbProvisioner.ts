@@ -149,6 +149,8 @@ export const OFFLINE_WIFI_SHELL =
   'settings put global wifi_wakeup_enabled 0; ' +
   'settings put global wifi_scan_always_enabled 0; ' +
   'settings put global wifi_poor_connection_avoidance_enabled 0; ' +
+  'settings put global network_recommendations_enabled 0; ' +
+  'settings put global wifi_connected_mac_randomization_enabled 0; ' +
   'settings put global private_dns_mode off; ' +
   'cmd wifi set-scan-always-available disabled >/dev/null 2>&1 || true; ' +
   'cmd wifi force-low-latency-mode enabled >/dev/null 2>&1 || true; ' +
@@ -157,6 +159,65 @@ export const OFFLINE_WIFI_SHELL =
 
 export const STOP_WIFI_GUARD_SHELL =
   'kill "$(cat /data/local/tmp/questmdm_wifi_guard.pid 2>/dev/null)" 2>/dev/null || true; rm -f /data/local/tmp/questmdm_wifi_guard.pid /data/local/tmp/questmdm_wifi_guard.sh';
+
+function buildWifiGuardScript(opts: { ssid?: string; connectCmd?: string }): string {
+  const ssid = opts.ssid?.trim() ?? '';
+  const hasNonAscii = ssid.length > 0 && /[^\x20-\x7e]/.test(ssid);
+  const connectedPattern =
+    ssid && !hasNonAscii
+      ? `*'\"'${shQuote(ssid)}'\"'*|*'SSID: '${shQuote(ssid)}','*`
+      : `*"Wifi is connected"*`;
+  const connectLines = opts.connectCmd ? `  ${opts.connectCmd} || true` : '';
+
+  const script = [
+    '#!/system/bin/sh',
+    'echo $$ > /data/local/tmp/questmdm_wifi_guard.pid',
+    'FAILS=0',
+    'while true; do',
+    '  sleep 8',
+    '  ST=$(cmd wifi status 2>/dev/null)',
+    '  IP=$(ip -4 addr show wlan0 2>/dev/null)',
+    '  OK=0',
+    '  case "$ST" in',
+    `    ${connectedPattern})`,
+    '      case "$IP" in',
+    '        *"inet "*) OK=1 ;;',
+    '      esac',
+    '      ;;',
+    '  esac',
+    '  if [ "$OK" -eq 1 ]; then',
+    '    FAILS=0',
+    '    continue',
+    '  fi',
+    '  FAILS=$((FAILS + 1))',
+    '  cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true',
+    '  cmd wifi start-scan >/dev/null 2>&1 || true',
+    '  sleep 1',
+    ...(connectLines ? [connectLines] : []),
+    '  sleep 4',
+    '  ST2=$(cmd wifi status 2>/dev/null)',
+    '  case "$ST2" in',
+    `    ${connectedPattern})`,
+    '      FAILS=0',
+    '      continue',
+    '      ;;',
+    '  esac',
+    '  if [ "$FAILS" -le 6 ] || [ $((FAILS % 4)) -eq 0 ]; then',
+    '    cmd wifi set-wifi-enabled disabled >/dev/null 2>&1 || true',
+    '    sleep 1',
+    '    cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true',
+    '    sleep 2',
+    '    cmd wifi start-scan >/dev/null 2>&1 || true',
+    '    sleep 1',
+    ...(connectLines ? [`  ${connectLines}`] : []),
+    '  fi',
+    'done',
+    '',
+  ].join('\n');
+
+  const b64 = Buffer.from(script, 'utf8').toString('base64');
+  return `${STOP_WIFI_GUARD_SHELL}; umask 077; printf '%s' '${b64}' | base64 -d > /data/local/tmp/questmdm_wifi_guard.sh && chmod 600 /data/local/tmp/questmdm_wifi_guard.sh && if command -v setsid >/dev/null 2>&1; then setsid sh /data/local/tmp/questmdm_wifi_guard.sh </dev/null >/dev/null 2>&1 & else nohup sh /data/local/tmp/questmdm_wifi_guard.sh </dev/null >/dev/null 2>&1 & fi`;
+}
 
 export function buildWifiGuardInstallCmd(wifi: WifiSyncOptions): string {
   const ssid = wifi.ssid.trim();
@@ -171,32 +232,11 @@ export function buildWifiGuardInstallCmd(wifi: WifiSyncOptions): string {
     alt && pass
       ? ` || cmd wifi connect-network ${shQuote(ssid)} ${alt} ${shQuote(pass)} >/dev/null 2>&1`
       : '';
-  const hasNonAscii = /[^\x20-\x7e]/.test(ssid);
-  const connectedCheck = hasNonAscii
-    ? `    *\"Wifi is connected\"*) ;;`
-    : `    *'\"'${shQuote(ssid)}'\"'*|*'SSID: '${shQuote(ssid)}','*) ;;`;
+  return buildWifiGuardScript({ ssid, connectCmd: `${connectPrimary}${connectAlt}` });
+}
 
-  const script = [
-    '#!/system/bin/sh',
-    'echo $$ > /data/local/tmp/questmdm_wifi_guard.pid',
-    'while true; do',
-    '  sleep 20',
-    '  ST=$(cmd wifi status 2>/dev/null)',
-    '  case "$ST" in',
-    connectedCheck,
-    '    *)',
-    '      cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true',
-    '      cmd wifi start-scan >/dev/null 2>&1 || true',
-    '      sleep 2',
-    `      ${connectPrimary}${connectAlt} || true`,
-    '      ;;',
-    '  esac',
-    'done',
-    '',
-  ].join('\n');
-
-  const b64 = Buffer.from(script, 'utf8').toString('base64');
-  return `${STOP_WIFI_GUARD_SHELL}; umask 077; printf '%s' '${b64}' | base64 -d > /data/local/tmp/questmdm_wifi_guard.sh && chmod 600 /data/local/tmp/questmdm_wifi_guard.sh && nohup sh /data/local/tmp/questmdm_wifi_guard.sh >/dev/null 2>&1 </dev/null &`;
+export function buildSavedWifiGuardInstallCmd(targetSsid?: string): string {
+  return buildWifiGuardScript({ ssid: targetSsid });
 }
 
 async function applyOfflineWifiSettings(adb: string, serial: string): Promise<void> {
@@ -376,7 +416,7 @@ export async function connectUsbDeviceWifi(
         '-s',
         serial,
         'shell',
-        'svc wifi enable >/dev/null 2>&1 || true; cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true; cmd wifi remove-all-suggestions >/dev/null 2>&1 || true',
+        `${STOP_WIFI_GUARD_SHELL}; svc wifi enable >/dev/null 2>&1 || true; cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true; cmd wifi remove-all-suggestions >/dev/null 2>&1 || true`,
       ],
       6_000,
     ).catch(() => '');

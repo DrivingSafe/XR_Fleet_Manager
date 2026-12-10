@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildSavedWifiGuardInstallCmd,
   buildWifiGuardInstallCmd,
   isConnectedToTargetSsid,
   OFFLINE_WIFI_SHELL,
@@ -75,18 +76,24 @@ test('OFFLINE_WIFI_SHELL: 폐쇄망 Wi-Fi 절전 차단 및 Deep Doze 비활성�
   assert.match(OFFLINE_WIFI_SHELL, /wifi_sleep_policy 2/);
   assert.match(OFFLINE_WIFI_SHELL, /wifi_idle_ms 86400000/);
   assert.match(OFFLINE_WIFI_SHELL, /wifi_suspend_optimizations_enabled 0/);
+  assert.match(OFFLINE_WIFI_SHELL, /network_recommendations_enabled 0/);
+  assert.match(OFFLINE_WIFI_SHELL, /wifi_connected_mac_randomization_enabled 0/);
   assert.match(OFFLINE_WIFI_SHELL, /dumpsys deviceidle disable deep/);
 });
 
-test('buildWifiGuardInstallCmd: 영문/한글 SSID 와 특수문자 비밀번호 안전 이스케이프 및 싱글톤 설치 명령 생성', () => {
+test('buildWifiGuardInstallCmd: 영문/한글 SSID 와 특수문자 비밀번호 안전 이스케이프 및 라디오 재시작 복구 포함', () => {
   const asciiCmd = buildWifiGuardInstallCmd({ ssid: "XR'Lab 5G", password: "p@ss'word!", security: 'wpa2' });
   assert.ok(asciiCmd.startsWith(STOP_WIFI_GUARD_SHELL));
   assert.match(asciiCmd, /umask 077/);
   assert.match(asciiCmd, /chmod 600 \/data\/local\/tmp\/questmdm_wifi_guard\.sh/);
+  assert.match(asciiCmd, /setsid sh \/data\/local\/tmp\/questmdm_wifi_guard\.sh/);
   const m1 = asciiCmd.match(/printf '%s' '([^']+)'/);
   assert.ok(m1?.[1]);
   const decoded1 = Buffer.from(m1[1], 'base64').toString('utf8');
   assert.match(decoded1, /questmdm_wifi_guard\.pid/);
+  assert.match(decoded1, /sleep 8/);
+  assert.match(decoded1, /ip -4 addr show wlan0/);
+  assert.match(decoded1, /cmd wifi set-wifi-enabled disabled/);
   assert.match(decoded1, /cmd wifi connect-network 'XR'\\''Lab 5G' wpa2 'p@ss'\\''word!'/);
   assert.match(decoded1, /wpa3 'p@ss'\\''word!'/);
 
@@ -96,6 +103,23 @@ test('buildWifiGuardInstallCmd: 영문/한글 SSID 와 특수문자 비밀번호
   const decoded2 = Buffer.from(m2[1], 'base64').toString('utf8');
   assert.match(decoded2, /\*"Wifi is connected"\*/);
   assert.match(decoded2, /cmd wifi connect-network '실습실_5G' open/);
+});
+
+test('buildSavedWifiGuardInstallCmd: 자격증명 없는 기존 기기용 라디오/스캔 자동 복구 가드 생성', () => {
+  const cmdAscii = buildSavedWifiGuardInstallCmd('iptime5g');
+  const m1 = cmdAscii.match(/printf '%s' '([^']+)'/);
+  assert.ok(m1?.[1]);
+  const decoded1 = Buffer.from(m1[1], 'base64').toString('utf8');
+  assert.match(decoded1, /'iptime5g'/);
+  assert.doesNotMatch(decoded1, /cmd wifi connect-network/);
+  assert.match(decoded1, /cmd wifi start-scan/);
+  assert.match(decoded1, /cmd wifi set-wifi-enabled disabled/);
+
+  const cmdGeneric = buildSavedWifiGuardInstallCmd();
+  const m2 = cmdGeneric.match(/printf '%s' '([^']+)'/);
+  assert.ok(m2?.[1]);
+  const decoded2 = Buffer.from(m2[1], 'base64').toString('utf8');
+  assert.match(decoded2, /\*"Wifi is connected"\*/);
 });
 
 test('parseUsbAdbDevices: 데몬 시작 메시지 및 무선 IP 항목 제외 후 USB 시리얼/상태 정확 파싱', () => {

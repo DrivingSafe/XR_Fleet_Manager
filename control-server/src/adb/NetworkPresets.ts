@@ -197,6 +197,12 @@ export class NetworkPresetsStore {
     return [...ordered].slice(0, 12);
   }
 
+  findWifiPresetBySsid(ssid: string): WifiPreset | undefined {
+    const clean = ssid.trim();
+    if (!clean) return undefined;
+    return this.wifiPresets.find((w) => w.ssid === clean);
+  }
+
   upsertWifiPreset(input: {
     id?: string;
     label?: string;
@@ -565,8 +571,8 @@ export async function applyWifiBatch(opts: {
             : null;
 
         // 무선 ADB에서 즉시 망을 바꾸거나 현재 망을 forget 하면 소켓이 끊겨 타임아웃되므로,
-        // 단일 nohup 백그라운드 스크립트 안에서 기존 망 정리 → 스캔 → 새 망 연결을 순차 실행한다.
-        const innerSteps: string[] = ['sleep 0.4'];
+        // 단일 nohup 백그라운드 스크립트 안에서 기존 가드 종료 → 기존 망 정리 → 스캔 → 새 망 연결을 순차 실행한다.
+        const innerSteps: string[] = ['sleep 0.4', STOP_WIFI_GUARD_SHELL];
         const idsToForget = saved.filter((n) => (lockWifi ? true : n.ssid === primary.ssid)).map((n) => n.id);
         for (const id of idsToForget) {
           innerSteps.push(`cmd wifi forget-network ${id} >/dev/null 2>&1 || true`);
